@@ -8,16 +8,16 @@ import (
 	"testing"
 )
 
-func TestExpandEmptyContextIsOmitted(t *testing.T) {
+func TestFinalEmptyContextIsOmitted(t *testing.T) {
 	for _, p := range []*Profile{SHAKE256, TURBOSHAKE256} {
 		t.Run(p.Name, func(t *testing.T) {
 			d := p.FromSecret(bytes.Repeat([]byte{0x42}, SecretLen))
-			missing := d.Expand("rsp", nil, SecretLen)
-			empty := d.Expand("rsp", []byte{}, SecretLen)
+			missing := d.Clone().Final("rsp", nil)
+			empty := d.Clone().Final("rsp", []byte{})
 			if !bytes.Equal(empty, missing) {
 				t.Fatalf("empty context differs from missing:\n got %x\nwant %x", empty, missing)
 			}
-			if bytes.Equal(d.Expand("rsp", []byte{0}, SecretLen), missing) {
+			if bytes.Equal(d.Final("rsp", []byte{0}), missing) {
 				t.Fatal("nonempty context was omitted")
 			}
 		})

@@ -7,8 +7,9 @@ standard for test vectors: a second implementation, written from the
 document, that reproduces every value byte for byte. A disagreement is a
 defect in the text, in one of the implementations, or in the vectors.
 
-Structure is deliberately unlike the Go: plain functions over byte
-strings, no deck object. SHAKE256 comes from CPython's hashlib, which is
+The engine operations are plain functions over dictionaries holding a
+framed byte string and its context role; None marks an ended engine.
+SHAKE256 comes from CPython's hashlib, which is
 an implementation independent of Go's. The Keccak permutation here is
 written from FIPS 202 and is checked against hashlib at 24 rounds before
 any vector is derived.
@@ -134,8 +135,8 @@ class Profile:
         return self.df(b"tls13 hash" + x, SECRET_LEN)
 
     def mac(self, key, message, l):
-        # MAC(key, message, L) = Derive(Init(key), "mac", message, L)
-        return expand(self, key, b"mac", message, l)
+        # MAC(key, message, L) = Final(Init(key), "mac", message, L)
+        return final(self, init(key), b"mac", message, l)
 
 
 SHAKE256 = Profile("TLS13_SHAKE256", 24, True)
@@ -144,39 +145,56 @@ TURBOSHAKE256 = Profile("TLS13_TURBOSHAKE256", 12, False)
 
 # ------------------------------------------------------- Deck operations
 
-def init(sl=SCHEDULE_LABEL):
-    return frame(sl)
+def init(seed=None, sl=SCHEDULE_LABEL):
+    seq = frame(sl)
+    if seed is not None:
+        seq += frame(b"seed") + frame(seed)
+    return {"input": seq, "schedule_label": sl,
+            "ctag": b"th__" if seed is None else b"ctx_"}
 
 
-def seeded(seed, sl=SCHEDULE_LABEL):
-    # Init(seed): the seed is framed under the 4-octet tag "seed"
-    return init(sl) + frame(b"seed") + frame(seed)
+def _sequence(d):
+    if d["input"] is None:
+        raise RuntimeError("dec engine has ended")
+    return d["input"]
+
+
+def clone(d):
+    _sequence(d)
+    return dict(d)                 # byte strings are immutable
 
 
 def absorb(d, tag, v):
-    if tag not in (b"psk_", b"shs_", b"th__", b"ctx_"):
+    seq = _sequence(d)
+    if tag not in (b"psk_", b"shs_", b"seed", b"th__", b"ctx_"):
         raise ValueError("invalid Absorb tag")
-    return d + frame(tag) + frame(v)
+    d["input"] = seq + frame(tag) + frame(v)
+    return d
 
 
-def derive(p, d, label, ctag=None, context=None, l=SECRET_LEN):
-    seq = d
+def derive(p, d, label, context=None, l=SECRET_LEN):
+    seq = _sequence(d)
+    if not 1 <= l <= 65535:
+        raise ValueError("invalid output length")
     if context:
-        seq += frame(ctag) + frame(context)
+        seq += frame(d["ctag"]) + frame(context)
     seq += frame(label) + frame(b"out_") + frame(u16(l))
     return p.df(seq, l)
 
 
-def derive_secret(p, d, label, transcript):
-    return derive(p, d, label, b"th__", transcript, SECRET_LEN)
+def final(p, d, label, context=None, l=SECRET_LEN):
+    value = derive(p, d, label, context, l)
+    d["input"] = None
+    return value
 
 
 REGISTERED_LABELS = set(b"ebk ibk rbk drv cet ees cht sht cat sat exs rss fin "
                         b"mac key upd rsp exl exp ipk eca hca snk".split())
 
 
-def derive_n(p, d, descriptors, ctag=b"ctx_", context=None):
+def derive_n(p, d, descriptors, context=None):
     """Encode a fixed ordered list, squeeze once, then split at sums."""
+    prefix = _sequence(d)
     specs = tuple(descriptors)
     if not 2 <= len(specs) <= 65535:
         raise ValueError("descriptor count must fit uint16 and exceed one")
@@ -185,11 +203,8 @@ def derive_n(p, d, descriptors, ctag=b"ctx_", context=None):
         raise ValueError("labels must be distinct registered labels")
     if any(not 1 <= n <= 65535 for n in sizes) or sum(sizes) > 65535:
         raise ValueError("invalid individual or total output length")
-    prefix = d
     if context:
-        if ctag not in (b"ctx_", b"th__"):
-            raise ValueError("invalid context tag")
-        prefix += frame(ctag) + frame(context)
+        prefix += frame(d["ctag"]) + frame(context)
     terminal = frame(b"outs") + frame(u16(len(specs)))
     terminal += b"".join(frame(label) + frame(b"out_") + frame(u16(n))
                          for label, n in specs)
@@ -198,13 +213,25 @@ def derive_n(p, d, descriptors, ctag=b"ctx_", context=None):
     return tuple(stream[a:b] for a, b in zip(bounds, bounds[1:]))
 
 
-def expand(p, secret, label, context, l, sl=SCHEDULE_LABEL):
-    return derive(p, seeded(secret, sl), label, b"ctx_", context, l)
+def final_n(p, d, descriptors, context=None):
+    values = derive_n(p, d, descriptors, context)
+    d["input"] = None
+    return values
 
 
-def ratchet(p, d, sl=SCHEDULE_LABEL):
-    residue = derive(p, d, b"drv", b"th__", None, SECRET_LEN)
-    return seeded(residue, sl), residue
+def ratchet(p, d, descriptors=None):
+    _sequence(d)
+    if descriptors is None:
+        residue = derive(p, d, b"drv")
+        outputs = ()
+    else:
+        # The augmented list, including the residue, obeys DeriveN's rules.
+        values = derive_n(p, d, [*descriptors, (b"drv", SECRET_LEN)])
+        outputs, residue = values[:-1], values[-1]
+    successor = init(residue, d["schedule_label"])
+    successor["ctag"] = b"th__"   # Ratchet returns a live stage trunk
+    d["input"] = None
+    return successor if descriptors is None else (successor, *outputs)
 
 
 # ---------------------------------------------------------------- Output
@@ -242,46 +269,49 @@ def emit(p):
 
     section("Early stage")
     e = init()
-    out("Init() sequence", e)
-    n = len(e)
-    e = absorb(e, b"psk_", psk)
-    out('Absorb(E,"psk_",PSK) contributed', e[n:])
+    out("Init() sequence", e["input"])
+    n = len(e["input"])
+    absorb(e, b"psk_", psk)
+    out('Absorb(E,"psk_",PSK) contributed', e["input"][n:])
 
-    c_e, early_exporter_secret = derive_n(p, e, [(b"cet", 64), (b"ees", 64)], b"th__", th_ch)
-    binder_key, residue_eh = derive_n(p, e, [(b"rbk", 64), (b"drv", 64)])
+    e0 = clone(e)
+    h, binder_key = ratchet(p, e, [(b"rbk", SECRET_LEN)])
+    c_e, early_exporter_secret = final_n(
+        p, e0, [(b"cet", SECRET_LEN), (b"ees", SECRET_LEN)], th_ch)
     out("c_e_traffic", c_e)
     out("early_exporter_secret", early_exporter_secret)
     out("binder_key (rbk)", binder_key)
 
-    e0 = init()
-    m = len(e0)
-    e0 = absorb(e0, b"psk_", b"")
-    out('Absorb(E,"psk_","") contributed', e0[m:])
+    absent_e = init()
+    m = len(absent_e["input"])
+    absorb(absent_e, b"psk_", b"")
+    out('Absorb(E,"psk_","") contributed', absent_e["input"][m:])
 
     section("PSK binder")
-    bfk = expand(p, binder_key, b"fin", None, SECRET_LEN)
+    bfk = final(p, init(binder_key), b"fin")
     out("finished_key (binder)", bfk)
     out("binder verify_data", p.mac(bfk, th_ch0, FLEN))
 
     section("External PSK binder")
-    external_binder_key, _ = derive_n(
-        p, e, [(b"ebk", SECRET_LEN), (b"drv", SECRET_LEN)])
-    external_finished_key = expand(p, external_binder_key, b"fin",
-                                   None, SECRET_LEN)
+    external_e = absorb(init(), b"psk_", psk)
+    _, external_binder_key = ratchet(p, external_e, [(b"ebk", SECRET_LEN)])
+    external_finished_key = final(p, init(external_binder_key), b"fin")
     out("binder_key (ebk)", external_binder_key)
     out("finished_key (external binder)", external_finished_key)
     out("external binder verify_data",
         p.mac(external_finished_key, th_ch0, FLEN))
 
     section("Handshake stage")
-    h = absorb(seeded(residue_eh), b"shs_", ss)
-    out("residue E->H", residue_eh)
-    c_hs, s_hs = derive_n(p, h, [(b"cht", 64), (b"sht", 64)], b"th__", th_sh)
+    # Appendix diagnostics inspect the seed in the successor's framed input;
+    # residues are not outputs of the Ratchet interface.
+    out("residue E->H", h["input"][-SECRET_LEN:])
+    absorb(h, b"shs_", ss)
+    c_hs, s_hs = derive_n(p, h, [(b"cht", 64), (b"sht", 64)], th_sh)
     out("c_hs_traffic", c_hs)
     out("s_hs_traffic", s_hs)
 
     section("Finished")
-    handshake = {role: derive_n(p, seeded(secret), [(b"fin", 64), (b"key", 28)])
+    handshake = {role: final_n(p, init(secret), [(b"fin", 64), (b"key", 28)])
                  for role, secret in (("client", c_hs), ("server", s_hs))}
     out("finished_key (server)", handshake["server"][0])
     out("server verify_data", p.mac(handshake["server"][0], th_pre_sf, FLEN))
@@ -291,30 +321,31 @@ def emit(p):
         out(f"key_block ({role} handshake)", handshake[role][1])
 
     section("Application stage")
-    t, residue_ht = ratchet(p, h)
-    out("residue H->T", residue_ht)
+    t = ratchet(p, h)
+    out("residue H->T", t["input"][-SECRET_LEN:])
     c_ap, s_ap, exporter_secret = derive_n(
-        p, t, [(b"cat", 64), (b"sat", 64), (b"exs", 64)], b"th__", th_sf)
-    resumption_secret = derive_secret(p, t, b"rss", th_cf)
+        p, t, [(b"cat", 64), (b"sat", 64), (b"exs", 64)], th_sf)
+    resumption_secret = derive(p, t, b"rss", th_cf)
+    del t
     out("c_ap_traffic", c_ap)
     out("s_ap_traffic", s_ap)
     out("exporter_secret", exporter_secret)
     out("resumption_secret", resumption_secret)
 
     section("Record keys (Nk=16, Nn=12 of TLS_AES_128_GCM)")
-    application = {role: derive_n(p, seeded(secret), [(b"upd", 64), (b"key", 28)])
+    application = {role: final_n(p, init(secret), [(b"upd", 64), (b"key", 28)])
                    for role, secret in (("client", c_ap), ("server", s_ap))}
     kb = application["client"][1]
     out("key_block", kb)
     out("write_key = key_block[0..16]", kb[:16])
     out("write_iv  = key_block[16..28]", kb[16:])
     out("key_block (server application)", application["server"][1])
-    out("key_block (early)", expand(p, c_e, b"key", None, 28))
+    out("key_block (early)", final(p, init(c_e), b"key", l=28))
 
     section("Key update")
     out("app_traffic_secret_1", application["client"][0])
     out("server_app_traffic_secret_1", application["server"][0])
-    generation_one = {role: derive_n(p, seeded(pair[0]), [(b"upd", 64), (b"key", 28)])
+    generation_one = {role: final_n(p, init(pair[0]), [(b"upd", 64), (b"key", 28)])
                       for role, pair in application.items()}
     for role, pair in generation_one.items():
         out(f"key_block ({role} generation 1)", pair[1])
@@ -323,21 +354,21 @@ def emit(p):
 
     section("Resumption")
     out("resumption_psk (nonce)",
-        expand(p, resumption_secret, b"rsp", b"nonce", SECRET_LEN))
+        final(p, init(resumption_secret), b"rsp", b"nonce"))
     out("resumption_psk (empty nonce)",
-        expand(p, resumption_secret, b"rsp", None, SECRET_LEN))
+        final(p, init(resumption_secret), b"rsp"))
 
     section("Exporters")
-    exporter_label_secret = expand(p, exporter_secret, b"exl",
-                                   b"test label", SECRET_LEN)
-    early_exporter_label_secret = expand(p, early_exporter_secret, b"exl",
-                                         b"test label", SECRET_LEN)
+    exporter_label_secret = final(p, init(exporter_secret), b"exl",
+                                  b"test label", SECRET_LEN)
+    early_exporter_label_secret = final(p, init(early_exporter_secret), b"exl",
+                                        b"test label", SECRET_LEN)
     out("exporter_label_secret", exporter_label_secret)
     out("TLS-Exporter (32 octets)",
-        expand(p, exporter_label_secret, b"exp", th(b"test context"), 32))
+        final(p, init(exporter_label_secret), b"exp", th(b"test context"), 32))
     out("early_exporter_label_secret", early_exporter_label_secret)
     out("early exporter (32 octets)",
-        expand(p, early_exporter_label_secret, b"exp", th(b"test context"), 32))
+        final(p, init(early_exporter_label_secret), b"exp", th(b"test context"), 32))
 
     section("PSK import")
     # RFC 9258 ImportedIdentity, TLS presentation language:
@@ -354,69 +385,69 @@ def emit(p):
           + (0x0304).to_bytes(2, "big")
           + target_kdf.to_bytes(2, "big"))
     out("ImportedIdentity", ii)
-    ipsk = expand(p, epsk, b"ipk", th(ii), SECRET_LEN)
+    ipsk = final(p, init(epsk), b"ipk", th(ii))
     out("ipsk (ipk)", ipsk)
 
     section("ECH acceptance confirmations")
-    out("accept_confirmation",
-        expand(p, inner, b"eca", th(b"ech_conf_messages"), 8))
-    out("hrr_accept_confirmation",
-        expand(p, inner, b"hca",
-               th(b"hrr_ech_conf_messages"), 8))
+    ech = init(inner)
+    hrr_confirmation = final(p, clone(ech), b"hca",
+                             th(b"hrr_ech_conf_messages"), 8)
+    confirmation = final(p, ech, b"eca", th(b"ech_conf_messages"), 8)
+    out("accept_confirmation", confirmation)
+    out("hrr_accept_confirmation", hrr_confirmation)
 
     section('DTLS 1.3 (schedule_label "dtls13")')
     D = DTLS_SCHEDULE_LABEL
-    de = init(D)
-    out("Init() sequence (DTLS)", de)
-    de = absorb(de, b"psk_", psk)
-    _, d_early_residue = derive_n(p, de, [(b"rbk", 64), (b"drv", 64)])
-    dh = absorb(seeded(d_early_residue, D), b"shs_", ss)
-    d_c_hs, _ = derive_n(p, dh, [(b"cht", 64), (b"sht", 64)], b"th__", th_sh)
+    de = init(sl=D)
+    out("Init() sequence (DTLS)", de["input"])
+    absorb(de, b"psk_", psk)
+    dh, _ = ratchet(p, de, [(b"rbk", SECRET_LEN)])
+    absorb(dh, b"shs_", ss)
+    d_c_hs, _ = derive_n(p, dh, [(b"cht", 64), (b"sht", 64)], th_sh)
     out("c_hs_traffic (DTLS)", d_c_hs)
-    dt, _ = ratchet(p, dh, D)
-    d_c_ap, _, _ = derive_n(p, dt, [(b"cat", 64), (b"sat", 64), (b"exs", 64)], b"th__", th_sf)
+    dt = ratchet(p, dh)
+    d_c_ap, _, _ = derive_n(p, dt, [(b"cat", 64), (b"sat", 64), (b"exs", 64)], th_sf)
     out("c_ap_traffic (DTLS)", d_c_ap)
-    _, dtls_key_block = derive_n(p, seeded(d_c_ap, D), [(b"upd", 64), (b"key", 28)])
+    _, dtls_key_block = final_n(p, init(d_c_ap, D), [(b"upd", 64), (b"key", 28)])
     out("key_block (DTLS)", dtls_key_block)
-    out("sn_key (DTLS, Nk=16)", expand(p, d_c_ap, b"snk", None, 16, D))
-    out("sn_key (DTLS handshake, Nk=16)", expand(p, d_c_hs, b"snk", None, 16, D))
+    out("sn_key (DTLS, Nk=16)", final(p, init(d_c_ap, D), b"snk", l=16))
+    out("sn_key (DTLS handshake, Nk=16)", final(p, init(d_c_hs, D), b"snk", l=16))
 
     for name, components in [
             ("PSK-only", []),
             ("hybrid", [th(b"hybrid component 1"), th(b"hybrid component 2")])]:
         section(name)
         early = absorb(init(), b"psk_", psk)
-        _, residue = derive_n(p, early, [(b"rbk", 64), (b"drv", 64)])
-        handshake = seeded(residue)
+        handshake, _ = ratchet(p, early, [(b"rbk", SECRET_LEN)])
         for component in components:
             handshake = absorb(handshake, b"shs_", component)
         c_hs, s_hs = derive_n(
-            p, handshake, [(b"cht", 64), (b"sht", 64)], b"th__", th_sh)
+            p, handshake, [(b"cht", 64), (b"sht", 64)], th_sh)
         out(f"c_hs_traffic ({name})", c_hs)
         out(f"s_hs_traffic ({name})", s_hs)
-        application, _ = ratchet(p, handshake)
+        application = ratchet(p, handshake)
         c_ap, _, _ = derive_n(
             p, application, [(b"cat", 64), (b"sat", 64), (b"exs", 64)],
-            b"th__", th_sf)
+            th_sf)
         out(f"c_ap_traffic ({name})", c_ap)
 
     section("Imported PSK and no-PSK variants")
-    imported_binder, imported_residue = derive_n(
-        p, absorb(init(), b"psk_", ipsk), [(b"ibk", 64), (b"drv", 64)])
+    imported_h, imported_binder = ratchet(
+        p, absorb(init(), b"psk_", ipsk), [(b"ibk", SECRET_LEN)])
     out("binder_key (ibk)", imported_binder)
-    imported_fk = expand(p, imported_binder, b"fin", None, SECRET_LEN)
+    imported_fk = final(p, init(imported_binder), b"fin")
     out("finished_key (imported binder)", imported_fk)
     out("imported binder verify_data", p.mac(imported_fk, th_ch0, FLEN))
-    out("residue E->H (imported)", imported_residue)
-    imported_h = absorb(seeded(imported_residue), b"shs_", ss)
+    out("residue E->H (imported)", imported_h["input"][-SECRET_LEN:])
+    absorb(imported_h, b"shs_", ss)
     imported_secrets = derive_n(
-        p, imported_h, [(b"cht", 64), (b"sht", 64)], b"th__", th_sh)
+        p, imported_h, [(b"cht", 64), (b"sht", 64)], th_sh)
     for role, value in zip(("c", "s"), imported_secrets):
         out(f"{role}_hs_traffic (imported)", value)
-    absent_h, absent_residue = ratchet(p, e0)
-    out("residue E->H (no PSK)", absent_residue)
+    absent_h = ratchet(p, absent_e)
+    out("residue E->H (no PSK)", absent_h["input"][-SECRET_LEN:])
     absent_secrets = derive_n(
-        p, absorb(absent_h, b"shs_", ss), [(b"cht", 64), (b"sht", 64)], b"th__", th_sh)
+        p, absorb(absent_h, b"shs_", ss), [(b"cht", 64), (b"sht", 64)], th_sh)
     for role, value in zip(("c", "s"), absent_secrets):
         out(f"{role}_hs_traffic (no PSK)", value)
 
@@ -448,8 +479,8 @@ def emit(p):
     cv_body = u16(0x0807) + frame(bytes(64))
     certificate_verify = b"\x0f" + len(cv_body).to_bytes(3, "big") + cv_body
     def tls_exporter(label, context, length):
-        label_secret = expand(p, exporter_secret, b"exl", label, SECRET_LEN)
-        return expand(p, label_secret, b"exp", th(context), length)
+        label_secret = final(p, init(exporter_secret), b"exl", label, SECRET_LEN)
+        return final(p, init(label_secret), b"exp", th(context), length)
     hc = tls_exporter(
         b"EXPORTER-server authenticator handshake context", b"", SECRET_LEN)
     fk = tls_exporter(

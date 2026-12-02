@@ -67,31 +67,35 @@ func emitVectors(p *Profile) {
 	e.Absorb("psk_", psk)
 	out("Absorb(E,\"psk_\",PSK) contributed", e.seq[n:])
 
-	early := e.DeriveN([]Output{{"cet", SecretLen}, {"ees", SecretLen}}, ctagTranscript, thCH)
+	e0 := e.Clone()
+	h, binder := e.RatchetN([]Output{{"rbk", SecretLen}})
+	binderKey := binder[0]
+	early := e0.FinalN([]Output{{"cet", SecretLen}, {"ees", SecretLen}}, thCH)
 	cETraffic, earlyExporterSecret := early[0], early[1]
-	binder := e.DeriveN([]Output{{"rbk", SecretLen}, {"drv", SecretLen}}, ctagTranscript, nil)
-	binderKey, residueEH := binder[0], binder[1]
 	out("c_e_traffic", cETraffic)
 	out("early_exporter_secret", earlyExporterSecret)
 	out("binder_key (rbk)", binderKey)
 
 	// The absent-PSK variant, whose absorbed bytes the draft pins.
-	e0 := p.Init()
-	m := len(e0.seq)
-	e0.Absorb("psk_", []byte(""))
-	out("Absorb(E,\"psk_\",\"\") contributed", e0.seq[m:])
+	noPSKEarly := p.Init()
+	m := len(noPSKEarly.seq)
+	noPSKEarly.Absorb("psk_", []byte(""))
+	out("Absorb(E,\"psk_\",\"\") contributed", noPSKEarly.seq[m:])
 
 	// ---- PSK binder ----------------------------------------------------
 	section("PSK binder")
-	binderFK := p.FromSecret(binderKey).Expand("fin", nil, SecretLen)
+	binderFK := p.FromSecret(binderKey).Final("fin", nil, SecretLen)
 	binderVD := p.MAC(binderFK, thCH0, FLen)
 	out("finished_key (binder)", binderFK)
 	out("binder verify_data", binderVD)
 
 	section("External PSK binder")
-	externalBundle := e.DeriveN([]Output{{"ebk", SecretLen}, {"drv", SecretLen}}, ctagTranscript, nil)
+	externalEarly := p.Init()
+	externalEarly.Absorb("psk_", psk)
+	externalH, externalBundle := externalEarly.RatchetN([]Output{{"ebk", SecretLen}})
+	externalH.Destroy()
 	externalBinderKey := externalBundle[0]
-	externalBinderFK := p.FromSecret(externalBinderKey).Expand("fin", nil, SecretLen)
+	externalBinderFK := p.FromSecret(externalBinderKey).Final("fin", nil, SecretLen)
 	externalBinderVD := p.MAC(externalBinderFK, thCH0, FLen)
 	out("binder_key (ebk)", externalBinderKey)
 	out("finished_key (external binder)", externalBinderFK)
@@ -99,19 +103,19 @@ func emitVectors(p *Profile) {
 
 	// ---- handshake stage -----------------------------------------------
 	section("Handshake stage")
-	out("residue E->H", residueEH)
-	h := p.FromSecret(residueEH)
-	e.Destroy()
+	// Appendix diagnostics inspect the seed already inside the successor;
+	// Ratchet's interface never returns a residue to the schedule.
+	out("residue E->H", h.seq[len(h.seq)-SecretLen:])
 	h.Absorb("shs_", ss)
-	hs := h.DeriveN([]Output{{"cht", SecretLen}, {"sht", SecretLen}}, ctagTranscript, thSH)
+	hs := h.DeriveN([]Output{{"cht", SecretLen}, {"sht", SecretLen}}, thSH)
 	cHsTraffic, sHsTraffic := hs[0], hs[1]
 	out("c_hs_traffic", cHsTraffic)
 	out("s_hs_traffic", sHsTraffic)
 
 	// ---- Finished ------------------------------------------------------
 	section("Finished")
-	clientHS := p.FromSecret(cHsTraffic).DeriveN([]Output{{"fin", SecretLen}, {"key", 28}}, ctagContext, nil)
-	serverHS := p.FromSecret(sHsTraffic).DeriveN([]Output{{"fin", SecretLen}, {"key", 28}}, ctagContext, nil)
+	clientHS := p.FromSecret(cHsTraffic).FinalN([]Output{{"fin", SecretLen}, {"key", 28}}, nil)
+	serverHS := p.FromSecret(sHsTraffic).FinalN([]Output{{"fin", SecretLen}, {"key", 28}}, nil)
 	finFK := serverHS[0]
 	finVD := p.MAC(finFK, thPreSF, FLen)
 	out("finished_key (server)", finFK)
@@ -123,16 +127,12 @@ func emitVectors(p *Profile) {
 
 	// ---- application stage ---------------------------------------------
 	section("Application stage")
-	refH := p.Init()
-	refH.seed(residueEH)
-	refH.Absorb("shs_", ss)
-	residueHT := refH.derive("drv", ctagTranscript, nil, SecretLen)
-	out("residue H->T", residueHT)
-
 	tt := h.Ratchet()
-	app := tt.DeriveN([]Output{{"cat", SecretLen}, {"sat", SecretLen}, {"exs", SecretLen}}, ctagTranscript, thSF)
+	out("residue H->T", tt.seq[len(tt.seq)-SecretLen:])
+	app := tt.DeriveN([]Output{{"cat", SecretLen}, {"sat", SecretLen}, {"exs", SecretLen}}, thSF)
 	cApTraffic, sApTraffic, exporterSecret := app[0], app[1], app[2]
-	resumptionSecret := tt.DeriveSecret("rss", thCF)
+	resumptionSecret := tt.Derive("rss", thCF)
+	tt.Destroy()
 	out("c_ap_traffic", cApTraffic)
 	out("s_ap_traffic", sApTraffic)
 	out("exporter_secret", exporterSecret)
@@ -140,42 +140,42 @@ func emitVectors(p *Profile) {
 
 	// ---- retained-secret derivations ------------------------------------
 	section("Record keys (Nk=16, Nn=12 of TLS_AES_128_GCM)")
-	clientApp := p.FromSecret(cApTraffic).DeriveN([]Output{{"upd", SecretLen}, {"key", 28}}, ctagContext, nil)
-	serverApp := p.FromSecret(sApTraffic).DeriveN([]Output{{"upd", SecretLen}, {"key", 28}}, ctagContext, nil)
+	clientApp := p.FromSecret(cApTraffic).FinalN([]Output{{"upd", SecretLen}, {"key", 28}}, nil)
+	serverApp := p.FromSecret(sApTraffic).FinalN([]Output{{"upd", SecretLen}, {"key", 28}}, nil)
 	keyBlock := clientApp[1]
 	out("key_block", keyBlock)
 	out("write_key = key_block[0..16]", keyBlock[:16])
 	out("write_iv  = key_block[16..28]", keyBlock[16:])
 	out("key_block (server application)", serverApp[1])
-	out("key_block (early)", p.FromSecret(cETraffic).Expand("key", nil, 28))
+	out("key_block (early)", p.FromSecret(cETraffic).Final("key", nil, 28))
 
 	section("Key update")
 	upd := clientApp[0]
 	out("app_traffic_secret_1", upd)
 	out("server_app_traffic_secret_1", serverApp[0])
-	clientNext := p.FromSecret(upd).DeriveN([]Output{{"upd", SecretLen}, {"key", 28}}, ctagContext, nil)
-	serverNext := p.FromSecret(serverApp[0]).DeriveN([]Output{{"upd", SecretLen}, {"key", 28}}, ctagContext, nil)
+	clientNext := p.FromSecret(upd).FinalN([]Output{{"upd", SecretLen}, {"key", 28}}, nil)
+	serverNext := p.FromSecret(serverApp[0]).FinalN([]Output{{"upd", SecretLen}, {"key", 28}}, nil)
 	out("key_block (client generation 1)", clientNext[1])
 	out("key_block (server generation 1)", serverNext[1])
 	out("app_traffic_secret_2 (lookahead)", clientNext[0])
 	out("server_app_traffic_secret_2 (lookahead)", serverNext[0])
 
 	section("Resumption")
-	rpsk := p.FromSecret(resumptionSecret).Expand("rsp", []byte("nonce"), SecretLen)
+	rpsk := p.FromSecret(resumptionSecret).Final("rsp", []byte("nonce"), SecretLen)
 	// An empty context is omitted rather than framed, so an empty
 	// ticket_nonce and an absent one are the same input.
-	rpskEmpty := p.FromSecret(resumptionSecret).Expand("rsp", nil, SecretLen)
+	rpskEmpty := p.FromSecret(resumptionSecret).Final("rsp", nil, SecretLen)
 	out("resumption_psk (nonce)", rpsk)
 	out("resumption_psk (empty nonce)", rpskEmpty)
 
 	section("Exporters")
-	exporterLabelSecret := p.FromSecret(exporterSecret).Expand("exl",
+	exporterLabelSecret := p.FromSecret(exporterSecret).Final("exl",
 		[]byte("test label"), SecretLen)
-	exporter := p.FromSecret(exporterLabelSecret).Expand("exp",
+	exporter := p.FromSecret(exporterLabelSecret).Final("exp",
 		p.TranscriptHash([]byte("test context")), 32)
-	earlyExporterLabelSecret := p.FromSecret(earlyExporterSecret).Expand("exl",
+	earlyExporterLabelSecret := p.FromSecret(earlyExporterSecret).Final("exl",
 		[]byte("test label"), SecretLen)
-	earlyExporter := p.FromSecret(earlyExporterLabelSecret).Expand("exp",
+	earlyExporter := p.FromSecret(earlyExporterLabelSecret).Final("exp",
 		p.TranscriptHash([]byte("test context")), 32)
 	out("exporter_label_secret", exporterLabelSecret)
 	out("TLS-Exporter (32 octets)", exporter)
@@ -195,16 +195,16 @@ func emitVectors(p *Profile) {
 	ii = append(ii, be16(0x0304)...) // target_protocol
 	ii = append(ii, be16(int(p.TargetKDF))...)
 	out("ImportedIdentity", ii)
-	ipsk := p.FromSecret(epsk).Expand("ipk",
+	ipsk := p.FromSecret(epsk).Final("ipk",
 		p.TranscriptHash(ii), SecretLen)
 	out("ipsk (ipk)", ipsk)
 
 	section("ECH acceptance confirmations")
 	d := p.FromSecret(inner)
-	accept := d.Expand("eca",
-		p.TranscriptHash([]byte("ech_conf_messages")), 8)
-	hrr := d.Expand("hca",
+	hrr := d.Clone().Final("hca",
 		p.TranscriptHash([]byte("hrr_ech_conf_messages")), 8)
+	accept := d.Final("eca",
+		p.TranscriptHash([]byte("ech_conf_messages")), 8)
 	out("accept_confirmation", accept)
 	out("hrr_accept_confirmation", hrr)
 
@@ -213,53 +213,52 @@ func emitVectors(p *Profile) {
 	de := p.InitDTLS()
 	out("Init() sequence (DTLS)", de.seq)
 	de.Absorb("psk_", psk)
-	db := de.DeriveN([]Output{{"rbk", SecretLen}, {"drv", SecretLen}}, ctagTranscript, nil)
-	dh := p.FromSecretDTLS(db[1])
-	de.Destroy()
+	dh, _ := de.RatchetN([]Output{{"rbk", SecretLen}})
 	dh.Absorb("shs_", ss)
-	dHS := dh.DeriveN([]Output{{"cht", SecretLen}, {"sht", SecretLen}}, ctagTranscript, thSH)
+	dHS := dh.DeriveN([]Output{{"cht", SecretLen}, {"sht", SecretLen}}, thSH)
 	dCHs := dHS[0]
 	out("c_hs_traffic (DTLS)", dCHs)
 	dt := dh.Ratchet()
-	dApp := dt.DeriveN([]Output{{"cat", SecretLen}, {"sat", SecretLen}, {"exs", SecretLen}}, ctagTranscript, thSF)
+	dApp := dt.DeriveN([]Output{{"cat", SecretLen}, {"sat", SecretLen}, {"exs", SecretLen}}, thSF)
 	dCAp := dApp[0]
+	dt.Destroy()
 	out("c_ap_traffic (DTLS)", dCAp)
-	dRecord := p.FromSecretDTLS(dCAp).DeriveN([]Output{{"upd", SecretLen}, {"key", 28}}, ctagContext, nil)
+	dRecord := p.FromSecretDTLS(dCAp).FinalN([]Output{{"upd", SecretLen}, {"key", 28}}, nil)
 	dKB := dRecord[1]
 	out("key_block (DTLS)", dKB)
-	out("sn_key (DTLS, Nk=16)", p.FromSecretDTLS(dCAp).Expand("snk", nil, 16))
-	out("sn_key (DTLS handshake, Nk=16)", p.FromSecretDTLS(dCHs).Expand("snk", nil, 16))
+	out("sn_key (DTLS, Nk=16)", p.FromSecretDTLS(dCAp).Final("snk", nil, 16))
+	out("sn_key (DTLS handshake, Nk=16)", p.FromSecretDTLS(dCHs).Final("snk", nil, 16))
 
 	section("Imported PSK and no-PSK variants")
 	importedEarly := p.Init()
 	importedEarly.Absorb("psk_", ipsk)
-	importedBundle := importedEarly.DeriveN([]Output{{"ibk", SecretLen}, {"drv", SecretLen}}, ctagTranscript, nil)
+	importedH, importedBundle := importedEarly.RatchetN([]Output{{"ibk", SecretLen}})
 	out("binder_key (ibk)", importedBundle[0])
-	importedFK := p.FromSecret(importedBundle[0]).Expand("fin", nil, SecretLen)
+	importedFK := p.FromSecret(importedBundle[0]).Final("fin", nil, SecretLen)
 	out("finished_key (imported binder)", importedFK)
 	out("imported binder verify_data", p.MAC(importedFK, thCH0, FLen))
-	out("residue E->H (imported)", importedBundle[1])
-	importedH := p.FromSecret(importedBundle[1])
+	out("residue E->H (imported)", importedH.seq[len(importedH.seq)-SecretLen:])
 	importedH.Absorb("shs_", ss)
-	importedHS := importedH.DeriveN([]Output{{"cht", SecretLen}, {"sht", SecretLen}}, ctagTranscript, thSH)
+	importedHS := importedH.DeriveN([]Output{{"cht", SecretLen}, {"sht", SecretLen}}, thSH)
 	out("c_hs_traffic (imported)", importedHS[0])
 	out("s_hs_traffic (imported)", importedHS[1])
-	noPSKResidue := e0.DeriveSecret("drv", nil)
-	out("residue E->H (no PSK)", noPSKResidue)
-	noPSKH := e0.Ratchet()
+	importedH.Destroy()
+	noPSKH := noPSKEarly.Ratchet()
+	out("residue E->H (no PSK)", noPSKH.seq[len(noPSKH.seq)-SecretLen:])
 	noPSKH.Absorb("shs_", ss)
-	noPSKHS := noPSKH.DeriveN([]Output{{"cht", SecretLen}, {"sht", SecretLen}}, ctagTranscript, thSH)
+	noPSKHS := noPSKH.DeriveN([]Output{{"cht", SecretLen}, {"sht", SecretLen}}, thSH)
 	out("c_hs_traffic (no PSK)", noPSKHS[0])
 	out("s_hs_traffic (no PSK)", noPSKHS[1])
+	noPSKH.Destroy()
 
 	// ---- Exported Authenticator ----------------------------------------
 	// RFC 9261 under a KDF of the draft: 64-octet exporter values,
 	// TranscriptHash as the authenticator hash, MAC in place of HMAC.
 	section("Exported Authenticator (server)")
 	tlsExporter := func(label, context string, length int) []byte {
-		labelSecret := p.FromSecret(exporterSecret).Expand("exl",
+		labelSecret := p.FromSecret(exporterSecret).Final("exl",
 			[]byte(label), SecretLen)
-		return p.FromSecret(labelSecret).Expand("exp",
+		return p.FromSecret(labelSecret).Final("exp",
 			p.TranscriptHash([]byte(context)), length)
 	}
 	hc := tlsExporter("EXPORTER-server authenticator handshake context", "", SecretLen)
@@ -328,16 +327,15 @@ func emitVectors(p *Profile) {
 		section(fixture.name)
 		e := p.Init()
 		e.Absorb("psk_", psk)
-		binder := e.DeriveN([]Output{{"rbk", SecretLen}, {"drv", SecretLen}}, ctagTranscript, nil)
-		h := p.FromSecret(binder[1])
+		h, _ := e.RatchetN([]Output{{"rbk", SecretLen}})
 		for _, component := range fixture.components {
 			h.Absorb("shs_", component)
 		}
-		hs := h.DeriveN([]Output{{"cht", SecretLen}, {"sht", SecretLen}}, ctagTranscript, thSH)
+		hs := h.DeriveN([]Output{{"cht", SecretLen}, {"sht", SecretLen}}, thSH)
 		out("c_hs_traffic ("+fixture.name+")", hs[0])
 		out("s_hs_traffic ("+fixture.name+")", hs[1])
 		t := h.Ratchet()
-		app := t.DeriveN([]Output{{"cat", SecretLen}, {"sat", SecretLen}, {"exs", SecretLen}}, ctagTranscript, thSF)
+		app := t.DeriveN([]Output{{"cat", SecretLen}, {"sat", SecretLen}, {"exs", SecretLen}}, thSF)
 		out("c_ap_traffic ("+fixture.name+")", app[0])
 		t.Destroy()
 	}
