@@ -134,6 +134,15 @@ informative:
     seriesinfo:
       "EuroS&P": "2025, pp. 861-882"
       DOI: 10.1109/EUROSP63326.2025.00054
+  DMV26:
+    target: https://eprint.iacr.org/2026/2801
+    title: "Parallelizable modes for duplex-based authenticated
+      encryption"
+    author:
+      - ins: J. Daemen
+      - ins: S. Mella
+      - ins: G. Van Assche
+    date: 2026
   MW18:
     target: https://eprint.iacr.org/2018/077
     title: "On the Bit Security of Cryptographic Primitives"
@@ -1157,7 +1166,54 @@ shared secret, is a later Absorb into the new engine.  The old engine is
 retired, and any later operation on it fails.  {{key-schedule}}
 specifies which form each boundary uses.
 
-### Program Rules
+### Guarantees and Program Rules
+
+An instantiation of this interface is required to provide the first
+three guarantees below, each under the conditions given for it, and aims
+at the fourth.
+
+Inputs under "psk_", "shs_", and "seed" are secret, except the empty
+"psk_" input of a handshake without a PSK ({{absent-empty}}).  That
+input and inputs under "th__" and "ctx_" are public.
+
+Framing:
+: Each engine's input sequence decodes to exactly one list of framed
+  items.
+
+Dependency:
+: An output depends on everything absorbed into its engine before it,
+  earlier stages included, and on its call's context and descriptors.
+  It does not depend on inputs absorbed only into a sibling Clone.
+  Whether it also depends on earlier Derive calls on the same engine is
+  up to the instantiation.
+
+Pseudorandomness:
+: Outputs of calls with distinct framed inputs are jointly pseudorandom,
+  under this document's primitive assumptions and within the query
+  bounds the instantiation states ({{cryptographic-analysis}} for the
+  XOF instantiation).  For each challenged output, at least one secret
+  input on which it depends is sampled independently, with min-entropy
+  at the target security level ({{psk-entropy}}) conditioned on the
+  adversary's view.  No secret input of a challenged output is disclosed
+  or is itself challenged, and no value computed from a challenged
+  output is disclosed.
+
+  The shared secret has no such min-entropy given the public key shares.
+  For it, pseudorandomness needs a reduction to the key exchange's own
+  assumption, which is among the analysis {{open-analysis}} lists as not
+  yet established.  The conditions also do not cover an output whose
+  other secret inputs are disclosed, such as a PSK, or one component of
+  a hybrid shared secret.  Secrecy from the remaining shared secret then
+  rests on that same open analysis.
+
+Ratchet boundary:
+: Once the old engine and every Clone of it are erased, the new engine's
+  state does not give the earlier stage's outputs or secret inputs.  It
+  rests on a secret input of the earlier stage with min-entropy at the
+  target security level, or, where that input is the shared secret, on
+  the key exchange's own assumption ({{open-analysis}}).  This is the
+  intended guarantee, under the qualifications of
+  {{erasure-boundaries}}.
 
 Derive and Final calls on one engine occur in the same order on both
 peers.  An output that some handshakes skip while running the rest of
@@ -2220,6 +2276,9 @@ depends on the PSK's min-entropy ({{psk-entropy}}):  a low-entropy
 external PSK earns no forward secrecy there from that boundary alone.  A
 PSK-only handshake absorbs no asymmetric shared secret at all
 ({{absent-empty}}), so every boundary has the same PSK-entropy
+limitation.  The duplex sketch continues the state instead of reseeding
+from a squeeze.  It ends a Ratchet on an engine that holds a secret with
+calls of its own ({{duplex-boundaries}}), and has the same PSK-entropy
 limitation.
 
 The one-wayness argument is conditional on erasing the old trunk.  The
@@ -2324,6 +2383,7 @@ the XOF instantiation of {{xof-instantiation}}.  Both profiles share
 this schedule and differ only in the underlying permutation, so the
 comparison applies equally to TLS13_TURBOSHAKE256 and TLS13_SHAKE256,
 and the figure labels the dec engine side generically.
+{{duplex-instantiation}} gives counts for the duplex sketch.
 
 ~~~ aasvg
  RFC 9846 and RFC 9258            This document,
@@ -3201,3 +3261,140 @@ c_ap_traffic (hybrid):
   2c3d56389ed9582a11b61d36ffeee3f78feb25fcd576fa66166314bb465534d4
   e0beb9c1685e60cab2084b7db9ab0f77d30ec48a8aa8d6efa90af6250157a2b8
 ~~~~
+
+# A Duplex Instantiation {#duplex-instantiation}
+
+This appendix is non-normative.  It sketches a second instantiation of
+{{dec-interface}} to show what the interface allows and what that would
+cost.
+
+The sketch is not an interoperable profile.  Its trailer values, its
+encoding of chunked inputs, and test vectors are not defined.  This
+document does not show that it provides the guarantees of
+{{dec-interface}}.  A profile built on it would also need its own
+argument for separation from TranscriptHash and from
+TLS13_TURBOSHAKE256, which uses the same function
+({{domain-separation}}, {{profile-separation}}).
+
+## Construction
+
+The engine is the overwrite duplex of {{DHMVV25}}, Section 8, without a
+key, with the input chunking and counter-mode output of FlightDeck
+{{DMV26}}.  At capacity 512, each underlying call takes up to 128 octets
+of input and returns up to 128 octets.
+
+By Lemma 2 of {{DHMVV25}}, each call's output is a TurboSHAKE256 output
+over an unambiguous encoding of the inputs before it.  The sketch
+therefore rests on the same primitive assumption as the
+TLS13_TURBOSHAKE256 profile.  Lemma 2 does not by itself give the
+guarantees of {{dec-interface}}.
+
+Native XOF APIs do not provide this construction yet.  It absorbs after
+squeezing, which the {{RFC9861}} and {{FIPS202}} interfaces do not offer
+and {{turboshake-instantiation}} avoids on purpose.  A TurboSHAKE256
+implementation that takes the domain byte D can still compute the same
+outputs over an encoding of the earlier inputs and outputs, by Lemma 2.
+The counts in {{duplex-cost}} come from calling Keccak-p\[1600,12\]
+directly.
+
+## Operations
+
+Each operation runs the pending input through the underlying calls it
+needs, as {{duplex-ops-table}} lists.  An operation with outputs
+releases a prefix of its output stream, and {{duplex-state-figure}}
+shows the state after such a call.  Its outer part is octets 0 to 127,
+and its inner part is the trailer position and the capacity.
+
+~~~ aasvg
++-----------------------------------+----------+-----------+
+| outer part: octets 0 to 127       | 128..135 | capacity  |
++-----------------------------------+----------+-----------+
+  a Derive or Final releases up to    trailer    64 octets
+  all 128 octets                      position
+~~~
+{: #duplex-state-figure title="Duplex State After a Call With Output"}
+
+| Operation | Underlying calls | Octets released from first block |
+|---|---|---|
+| Init, Absorb | none, input is pending | none |
+| Clone | none, copies state and input | none |
+| Derive, DeriveN | pending input and tail | up to 128 |
+| Final, FinalN | pending input and tail | up to 128 |
+| Ratchet, short outputs | release call, closing call | up to 64 |
+| Ratchet, long outputs | release, absorb-only, closing | up to 128 |
+| Plain Ratchet, secret held | absorb-only call, closing call | none |
+| Plain Ratchet, no secret | none | none |
+{: #duplex-ops-table title="Duplex Operations"}
+
+A Ratchet's outputs are short when they total at most 64 octets.  Its
+release call frames its descriptors as Derive or DeriveN would, without
+the "drv" descriptor of the XOF instantiation.  Every Ratchet with
+outputs in this document runs on an engine that holds a secret.  The
+first-block limits of {{duplex-ops-table}} apply to the total output of
+a DeriveN.  A DeriveN's outputs are cut in order from one stream: the
+first block, then FlightDeck's counter blocks in counter order.  Inputs
+longer than FlightDeck's 8192-octet chunk, such as a long external PSK,
+use its chunking.
+
+An engine holds a secret once it has absorbed a secret input
+({{dec-interface}}), including input still pending.  An engine that
+continues another's state through Clone or Ratchet holds a secret if
+that engine did.  An absorb-only call takes the pending input, empty if
+none is pending, in as many underlying calls as it needs, and a closing
+call takes an empty input.  Both release nothing.
+
+## Stage Boundaries {#duplex-boundaries}
+
+Anyone holding a state can run Keccak-p backward through the last call.
+That gives the previous state's inner part, but not its outer part,
+which the last call's input overwrote.  Going further back needs that
+outer part in full.  Anything computed from the reached inner part and
+public input is still exposed.  That includes a FlightDeck counter
+block, and a Final with public input on a Clone of that state.
+
+A Ratchet on an engine that holds a secret therefore ends with two calls
+that release nothing beyond its own outputs.  The first is its release
+call when the Ratchet carries outputs and they are short.  Otherwise the
+first is an absorb-only call, made after any release call.  The second
+is a closing call.  The walk back from the new state then reaches only
+the inner part of the state after the first of these calls.  No other
+call reads that state.  At least 64 octets of its outer part are never
+released, so this walk stops there even when the Ratchet's own outputs
+are known.
+
+Derive, Final, and a Ratchet's release call each use a trailer of their
+own, and a Ratchet's absorb-only and closing calls share a fourth.  With
+one trailer for Derive and the release call, a Clone could repeat the
+release call as a Derive.  It could then run a Final with public input
+from the state the walk reaches.
+
+The two calls aim at the Ratchet boundary of {{dec-interface}}, under
+its qualifications.
+
+## Cost {#duplex-cost}
+
+{{duplex-count-table}} counts Keccak-p\[1600,12\] calls on a model of
+this sketch, with every Derive and Final on the duplex.  The workloads
+use a 64-octet PSK when present and a 32-octet shared secret, or two for
+the hybrid.
+
+| Handshake | Duplex | TLS13_TURBOSHAKE256 |
+|---|---|---|
+| PSK and 0-RTT ({{invocation-count}}) | 23 | 23 |
+| PSK without 0-RTT | 20 | 20 |
+| No PSK | 15 | 17 |
+| Hybrid with a PSK and 0-RTT | 23 | 25 |
+{: #duplex-count-table title="Keccak-p[1600,12] Calls per Handshake"}
+
+Continuing the state saves the XOF instantiation's plain Ratchet calls
+and its re-absorbed residues, which lengthen the calls after them.  In
+these workloads, the retained-secret derivations ({{expand-op}}) cost
+the same in both.  The Ratchet calls add one permutation at the binder
+Ratchet, whose release call is the first of its two, and two at the
+handshake Ratchet.  For these workloads, the sketch therefore costs the
+same as the XOF instantiation with a PSK and a single shared secret.  In
+them, without a PSK or with a hybrid key exchange, it saves two
+permutations.
+
+The other cost is FlightDeck's keyless form, which {{DMV26}} describes
+only in its closing paragraph.
