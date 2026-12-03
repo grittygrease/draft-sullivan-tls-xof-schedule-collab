@@ -2108,9 +2108,9 @@ Finished MAC Key ({{exported-authenticators}}).
 
 ## Hybrid Key Exchange {#hybrid-key-exchange}
 
-In the XOF instantiation, one uncompromised component keeps the
-derivation unpredictable even if another is adversarial.  Each component
-is absorbed as its own framed input ({{key-schedule}},
+In the XOF instantiation, one uncompromised component is intended to
+keep the derivation unpredictable even if another is adversarial.  Each
+component is absorbed as its own framed input ({{key-schedule}},
 {{domain-separation}}), and under the flat sponge claim
 ({{primitive-assumptions}}) an output is unpredictable if any input
 before it is.  Every leaf that depends on the shared secret binds a
@@ -2137,8 +2137,8 @@ schedule's output keys, not authentication.  Authentication of peer
 identity remains outside the cipher suite, as in TLS 1.3.  The schedule
 must provide indistinguishability of record keys and exporter outputs
 under the chosen AEAD, integrity of the handshake transcript through
-Finished and binder verification, forward secrecy from compromise of a
-handshake traffic secret to application traffic once the asymmetric
+Finished and binder verification, separation of application traffic
+secrets from a compromised handshake traffic secret once the asymmetric
 shared secret is used, and the TLS 1.3 0-RTT replay model when early
 data is accepted.
 
