@@ -11,7 +11,7 @@ class DeriveNTests(unittest.TestCase):
 
         PSK handshake, 32-byte shared secret, accepted early data; omit
         transcript hashing, tickets, updates and exporter requests. The
-        generation-zero record DeriveN calls still produce their successors.
+        generation-zero record FinalN calls still produce their successors.
         """
         class MeasuredProfile(v.Profile):
             def __init__(self, rounds):
@@ -32,36 +32,44 @@ class DeriveNTests(unittest.TestCase):
                     ch0, ch, sh, pre_sf, sf, cf = (
                         bytes([i]) * 64 for i in range(1, 7))
                     checkpoints = []
+                    trunks = []
 
-                    def stage_bundle(deck, labels, checkpoint):
-                        prefix = v.absorb(deck, b"th__", checkpoint)
+                    def stage_bundle(deck, labels, checkpoint, terminal=False):
+                        prefix = (deck["input"] + v.frame(b"th__")
+                                  + v.frame(checkpoint))
                         checkpoints.append(prefix)
-                        return v.derive_n(p, deck, [(x, 64) for x in labels],
-                                          b"th__", checkpoint)
+                        operation = v.final_n if terminal else v.derive_n
+                        return operation(p, deck, [(x, 64) for x in labels],
+                                         checkpoint)
 
                     with patch.object(v, "keccak_p", wraps=v.keccak_p) as perm:
                         e = v.absorb(v.init(), b"psk_", b"p" * 64)
-                        binder, residue = v.derive_n(
-                            p, e, [(b"rbk", 64), (b"drv", 64)])
-                        binder_fin = v.derive(p, v.seeded(binder), b"fin")
+                        trunks.append(e["input"])
+                        e0 = v.clone(e)
+                        h, binder = v.ratchet(p, e, [(b"rbk", 64)])
+                        binder_fin = v.final(p, v.init(binder), b"fin")
                         p.mac(binder_fin, ch0, 64)
-                        early, _ = stage_bundle(e, (b"cet", b"ees"), ch)
-                        v.derive(p, v.seeded(early), b"key", l=nk + 12)
+                        early, _ = stage_bundle(e0, (b"cet", b"ees"), ch,
+                                                terminal=True)
+                        v.final(p, v.init(early), b"key", l=nk + 12)
 
-                        h = v.absorb(v.seeded(residue), b"shs_", b"s" * 32)
+                        v.absorb(h, b"shs_", b"s" * 32)
+                        trunks.append(h["input"])
                         client_hs, server_hs = stage_bundle(h, (b"cht", b"sht"), sh)
                         for secret, checkpoint in ((server_hs, pre_sf), (client_hs, sf)):
-                            fin, _ = v.derive_n(p, v.seeded(secret),
-                                               [(b"fin", 64), (b"key", nk + 12)])
+                            fin, _ = v.final_n(p, v.init(secret),
+                                              [(b"fin", 64), (b"key", nk + 12)])
                             p.mac(fin, checkpoint, 64)
-                        t, _ = v.ratchet(p, h)
+                        t = v.ratchet(p, h)
+                        trunks.append(t["input"])
                         client_ap, server_ap, _ = stage_bundle(
                             t, (b"cat", b"sat", b"exs"), sf)
-                        checkpoints.append(v.absorb(t, b"th__", cf))
-                        v.derive_secret(p, t, b"rss", cf)
+                        checkpoints.append(t["input"] + v.frame(b"th__")
+                                           + v.frame(cf))
+                        v.derive(p, t, b"rss", cf)
                         for secret in (client_ap, server_ap):
-                            v.derive_n(p, v.seeded(secret),
-                                       [(b"upd", 64), (b"key", nk + 12)])
+                            v.final_n(p, v.init(secret),
+                                      [(b"upd", 64), (b"key", nk + 12)])
 
                     invocations = len(p.calls)
                     standalone = sum(len(data) // v.RATE + 1 +
@@ -71,7 +79,7 @@ class DeriveNTests(unittest.TestCase):
                     self.assertEqual(perm.call_count, standalone)
                     # All trunks are sub-rate. Each full checkpoint prefix
                     # feeds exactly one terminal call, so sharing saves zero.
-                    self.assertLess(max(map(len, (e, h, t))), v.RATE)
+                    self.assertLess(max(map(len, trunks)), v.RATE)
                     prefix_cost = sum(len(x) // v.RATE for x in checkpoints)
                     terminal_cost = 0
                     for data, count in p.calls:
@@ -110,14 +118,14 @@ class DeriveNTests(unittest.TestCase):
 
     def test_partition_order_label_and_context(self):
         for p in (v.SHAKE256, v.TURBOSHAKE256):
-            d = v.seeded(b"x" * 64)
+            d = v.init(b"x" * 64)
             spec = [(b"fin", 64), (b"key", 28)]
             base = v.derive_n(p, d, spec)
             for alt in (spec[::-1], [(b"fin", 63), (b"key", 29)],
                         [(b"upd", 64), (b"key", 28)]):
                 self.assertNotEqual(b"".join(base), b"".join(v.derive_n(p, d, alt)))
-            self.assertEqual(base, v.derive_n(p, d, spec, b"ctx_", b""))
-            self.assertNotEqual(base, v.derive_n(p, d, spec, b"ctx_", b"x"))
+            self.assertEqual(base, v.derive_n(p, d, spec, b""))
+            self.assertNotEqual(base, v.derive_n(p, d, spec, b"x"))
             self.assertNotEqual(base[0], v.derive(p, d, b"fin"))
 
     def test_invalid_descriptors_and_reserved_tag(self):
@@ -138,11 +146,11 @@ class DeriveNTests(unittest.TestCase):
 
     def test_single_output_empty_context(self):
         for p in (v.SHAKE256, v.TURBOSHAKE256):
-            d = v.seeded(b"s" * 64)
-            absent = v.derive(p, d, b"fin", b"ctx_", None)
-            self.assertEqual(absent, v.derive(p, d, b"fin", b"ctx_", b""))
+            d = v.init(b"s" * 64)
+            absent = v.derive(p, d, b"fin")
+            self.assertEqual(absent, v.derive(p, d, b"fin", b""))
             explicit = v.absorb(d, b"ctx_", b"")
-            self.assertNotEqual(absent, v.derive(p, explicit, b"fin", b"ctx_", None))
+            self.assertNotEqual(absent, v.derive(p, explicit, b"fin"))
 
 
 if __name__ == "__main__":

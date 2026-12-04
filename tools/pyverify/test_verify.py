@@ -7,19 +7,81 @@ import unittest
 import verify
 
 
+class EngineLifecycleTests(unittest.TestCase):
+    def test_profile_engine_matches_dictionary_api(self):
+        for profile in (verify.SHAKE256, verify.TURBOSHAKE256):
+            with self.subTest(profile=profile.name):
+                self.assertTrue(callable(getattr(profile, "from_secret", None)))
+                engine = profile.from_secret(b"secret")
+                reference = verify.init(b"secret")
+                specs = [(b"fin", 64), (b"key", 28)]
+                self.assertEqual(profile.sequence(engine), reference["input"])
+                self.assertEqual(engine.clone().final_n(specs),
+                                 verify.final_n(profile, verify.clone(reference), specs))
+                successor, binder = engine.ratchet([(b"rbk", 64)])
+                expected, expected_binder = verify.ratchet(
+                    profile, reference, [(b"rbk", 64)])
+                self.assertEqual(binder, expected_binder)
+                self.assertEqual(successor.final(b"rss", b"checkpoint"),
+                                 verify.final(profile, expected, b"rss", b"checkpoint"))
+                with self.assertRaisesRegex(RuntimeError, "ended"):
+                    engine.absorb(tag=b"shs_", value=b"later")
+
+    def test_retired_engines_reject_every_operation(self):
+        for profile in (verify.SHAKE256, verify.TURBOSHAKE256):
+            endings = {
+                "Final": lambda d: verify.final(profile, d, b"fin"),
+                "FinalN": lambda d: verify.final_n(
+                    profile, d, [(b"fin", 64), (b"key", 28)]),
+                "Ratchet": lambda d: verify.ratchet(profile, d),
+                "Ratchet with outputs": lambda d: verify.ratchet(
+                    profile, d, [(b"rbk", 64)]),
+            }
+            operations = {
+                "Absorb": lambda d: verify.absorb(d, b"psk_", b"x"),
+                "Clone": lambda d: verify.clone(d),
+                "Derive": lambda d: verify.derive(profile, d, b"fin"),
+                "DeriveN": lambda d: verify.derive_n(
+                    profile, d, [(b"fin", 64), (b"key", 28)]),
+                **endings,
+            }
+            for ending, finish in endings.items():
+                for operation, use in operations.items():
+                    with self.subTest(profile=profile.name, ending=ending,
+                                      operation=operation):
+                        d = verify.init()
+                        finish(d)
+                        with self.assertRaisesRegex(RuntimeError, "ended"):
+                            use(d)
+
+    def test_clone_is_independent_and_final_preserves_output(self):
+        for profile in (verify.SHAKE256, verify.TURBOSHAKE256):
+            with self.subTest(profile=profile.name):
+                d = verify.absorb(verify.init(), b"psk_", b"secret")
+                branch = verify.clone(d)
+                expected = verify.derive(profile, d, b"rss", b"checkpoint")
+                verify.absorb(branch, b"shs_", b"branch input")
+                self.assertNotEqual(expected, verify.final(
+                    profile, branch, b"rss", b"checkpoint"))
+                self.assertEqual(expected, verify.final(
+                    profile, d, b"rss", b"checkpoint"))
+                seeded = verify.init(b"secret")
+                specs = [(b"fin", 64), (b"key", 28)]
+                self.assertEqual(verify.derive_n(profile, seeded, specs),
+                                 verify.final_n(profile, seeded, specs))
+
+
 class ExpansionTests(unittest.TestCase):
     def test_empty_context_is_omitted(self):
         for profile in (verify.SHAKE256, verify.TURBOSHAKE256):
             with self.subTest(profile=profile.name):
                 seed = bytes(range(verify.SECRET_LEN))
-                missing = verify.expand(profile, seed, b"rsp", None,
-                                        verify.SECRET_LEN)
-                empty = verify.expand(profile, seed, b"rsp", b"",
-                                      verify.SECRET_LEN)
+                missing = verify.final(profile, verify.init(seed), b"rsp")
+                empty = verify.final(profile, verify.init(seed), b"rsp", b"")
                 self.assertEqual(empty, missing)
                 self.assertNotEqual(
-                    verify.expand(profile, seed, b"rsp", b"\0",
-                                  verify.SECRET_LEN), missing)
+                    verify.final(profile, verify.init(seed), b"rsp", b"\0"),
+                    missing)
 
     def test_server_finished_uses_pre_finished_checkpoint(self):
         for profile in (verify.SHAKE256, verify.TURBOSHAKE256):

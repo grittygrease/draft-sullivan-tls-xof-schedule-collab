@@ -14,7 +14,7 @@ const transcriptHashPrefix = "tls13 hash"
 // with plain SHAKE256 over the 24-round Keccak-f[1600] permutation.
 //
 // This profile needs no primitive beyond crypto/sha3. DF and
-// TranscriptHash are SHAKE256, and MAC is a Derive, so it is SHAKE256
+// TranscriptHash are SHAKE256, and MAC is a Final, so it is SHAKE256
 // too.
 var SHAKE256 = &Profile{
 	Name: "TLS13_SHAKE256",
