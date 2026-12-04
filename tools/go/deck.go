@@ -190,36 +190,50 @@ type Output struct {
 	Length int
 }
 
-// DeriveN binds all descriptors before one XOF call and partitions its
-// output in descriptor order. Empty contexts are omitted. The parent
-// deck is unchanged. Each result owns its storage independently.
-func (d *Deck) DeriveN(outputs []Output, context []byte) [][]byte {
-	d.requireLive()
-	if len(outputs) < 2 || len(outputs) > maxFrame {
-		panic("tls13deck: descriptor count out of range")
+func validateOutputs(outputs []Output, minimum int, prefix string) int {
+	if len(outputs) < minimum || len(outputs) > maxFrame {
+		panic(prefix + ": descriptor count out of range")
 	}
 	seen := make(map[string]bool, len(outputs))
 	total := 0
 	for _, o := range outputs {
 		checkLabel(o.Label)
 		if seen[o.Label] || o.Length < 1 || o.Length > maxFrame-total {
-			panic("tls13deck: invalid descriptor length, sum, or duplicate")
+			panic(prefix + ": invalid descriptor length, sum, or duplicate")
 		}
 		seen[o.Label] = true
 		total += o.Length
 	}
+	return total
+}
+
+func singleTail(seq []byte, label string, length int) []byte {
+	seq = frame(seq, []byte(label))
+	seq = frame(seq, []byte(tagOut))
+	return frame(seq, uint16be(length))
+}
+
+func multiTail(seq []byte, outputs []Output) []byte {
+	seq = frame(seq, []byte("outs"))
+	seq = frame(seq, uint16be(len(outputs)))
+	for _, o := range outputs {
+		seq = singleTail(seq, o.Label, o.Length)
+	}
+	return seq
+}
+
+// DeriveN binds all descriptors before one XOF call and partitions its
+// output in descriptor order. Empty contexts are omitted. The parent
+// deck is unchanged. Each result owns its storage independently.
+func (d *Deck) DeriveN(outputs []Output, context []byte) [][]byte {
+	d.requireLive()
+	total := validateOutputs(outputs, 2, "tls13deck")
 	seq := append([]byte(nil), d.seq...)
 	if len(context) != 0 {
 		seq = frame(seq, []byte(d.ctag))
 		seq = frame(seq, context)
 	}
-	seq = frame(seq, []byte("outs"))
-	seq = frame(seq, uint16be(len(outputs)))
-	for _, o := range outputs {
-		seq = frame(seq, []byte(o.Label))
-		seq = frame(seq, []byte(tagOut))
-		seq = frame(seq, uint16be(o.Length))
-	}
+	seq = multiTail(seq, outputs)
 	z := d.p.df(seq, total)
 	result := make([][]byte, len(outputs))
 	offset := 0
@@ -268,9 +282,7 @@ func (d *Deck) Derive(label string, context []byte, lengths ...int) []byte {
 		seq = frame(seq, []byte(d.ctag))
 		seq = frame(seq, context)
 	}
-	seq = frame(seq, []byte(label))
-	seq = frame(seq, []byte(tagOut))
-	seq = frame(seq, uint16be(l))
+	seq = singleTail(seq, label, l)
 	return d.p.df(seq, l)
 }
 

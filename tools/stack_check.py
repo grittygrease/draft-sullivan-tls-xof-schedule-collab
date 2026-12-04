@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Require real XOF handshakes, interop and exact stock-Go BoGo results."""
+"""Require real dec handshakes, XOF interop and exact stock-Go BoGo results."""
 from collections import Counter
 import json
 import os
@@ -17,9 +17,9 @@ HANDSHAKE_ROOTS = (
 HANDSHAKE_TESTS = (
     *HANDSHAKE_ROOTS,
     *(f"{test}/{profile}" for test in HANDSHAKE_ROOTS[:2]
-      for profile in ("TurboSHAKE256", "SHAKE256")),
+      for profile in ("TurboSHAKE256", "SHAKE256", "Duplex")),
     *(f"TestDecResumptionECH/{profile}/ECH={ech}/HRR={hrr}"
-      for profile in ("100", "101")
+      for profile in ("100", "101", "ff00")
       for ech in ("false", "true") for hrr in ("false", "true")),
 )
 # Each interop test skips unless its variable names a peer binary.
@@ -33,6 +33,7 @@ INTEROP_ROOTS = ("TestXOFInteropRustServer", "TestXOFInteropRustClient",
 INTEROP_TESTS = (
     *INTEROP_ROOTS,
     *(f"TestXOFInteropRustServer/{profile}" for profile in ("0100", "0101")),
+    *(f"TestXOFInteropRustServer/{profile}/duplex-first" for profile in ("0100", "0101")),
     *(f"TestXOFInteropStockServer/{profile}{case}"
       for profile in ("0100", "0101")
       for case in ("", "/fallback", "/required")),
@@ -132,7 +133,7 @@ def main():
         try:
             if label == "handshakes":
                 check_passed(label, run_tests(label, pattern, env), HANDSHAKE_TESTS)
-                print("check-stack: both XOF profiles passed; 13 handshake cases "
+                print("check-stack: all three profiles passed; 19 handshake cases "
                       "(negotiation, wire Finished, resumption/ECH/HRR, HKDF)")
             elif label == "interop":
                 missing = [str(path.relative_to(ROOT))
@@ -144,7 +145,8 @@ def main():
                 check_passed(label, run_tests(label, pattern, {**env, **peers}),
                              INTEROP_TESTS)
                 print("check-stack: interop passed; Go client to the altkdf-rs "
-                      "server in both profiles, altkdf-rs client to the Go server, "
+                      "server in both XOF profiles (including duplex-first fallback), "
+                      "altkdf-rs client to the Go server, "
                       "HKDF fallback and required-XOF abort against stock Go")
             else:
                 results = run_tests(label, pattern, env)
@@ -161,7 +163,7 @@ def main():
         print(f"check-stack: FAILED ({failed}/{len(checks)} checks); "
               f"loopback TCP is required; see {README}", file=sys.stderr)
         return 1
-    print("check-stack: PASS (both XOF profiles; altkdf-rs and stock Go "
+    print("check-stack: PASS (both XOF profiles and Duplex; altkdf-rs and stock Go "
           "interop; BoGo baseline unchanged)")
     return 0
 

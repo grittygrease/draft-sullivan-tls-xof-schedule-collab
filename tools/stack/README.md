@@ -9,16 +9,32 @@ source's failure or disagreement fails the check. The Go stack and both
 generators come from the same workspace; altkdf-rs is an independent
 implementation.
 
-`make check-stack` requires the Go stack. It runs both XOF profiles
+The Go TLS stack also runs the non-normative duplex appendix through the
+same dec engine interface. Its 77 `DUPLEX` values are checked against Go,
+Python and the appendix. The stack negotiates this third profile with
+Private Use TLS KDF Identifier `0xff00` and binds tickets to it. The
+appendix has no assigned identifier: its imported-PSK vector deliberately
+keeps `target_kdf = 0x0100`; an import for the negotiated duplex profile
+uses `0xff00`. The stack's handshake PSK support is ticket resumption;
+the retained-secret importer is tested separately.
+
+`make check-stack` requires the Go stack. It runs both XOF profiles and Duplex
 through negotiated TLS 1.3 handshakes, captured Finished verification,
 application data, resumption/ECH/HRR, and an HKDF control. It then runs
 live interop: the Go client against the altkdf-rs `tls-demo` server in
-both profiles, the altkdf-rs client against the Go server with matching
+both XOF profiles, including offers that prefer unsupported `0xff00`,
+the altkdf-rs client against the Go server with matching
 exporters, and a stock Go server, where a client that offers the XOF
 falls back to HKDF and one that requires it fails with
 handshake_failure. It compares every BoGo subtest name and result
 against stock Go 1.26.4: 1318 PASS and 2207 SKIP. Missing, extra or
 changed results fail.
+
+Duplex uses TurboSHAKE256 for transcript hashing and fresh duplex engines
+for retained-secret derivations and MACs. Its per-call input limit is
+8192 octets, which limits TLS exporter labels to 8089 octets. The XOF
+profiles retain their 65535-octet label limit. All three allow exporter
+outputs through 65535 octets.
 
 Setup needs network access, a stock Go, a Go bootstrap tree of Go 1.24.6
 or later (make.bash rejects older), Rust/Cargo, Python 3, Git, curl,

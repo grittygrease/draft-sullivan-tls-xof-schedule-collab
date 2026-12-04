@@ -6,6 +6,14 @@ import stack_check
 
 
 class StackCheckTests(unittest.TestCase):
+    def test_duplex_handshakes_are_required(self):
+        for root in stack_check.HANDSHAKE_ROOTS[:2]:
+            self.assertIn(f"{root}/Duplex", stack_check.HANDSHAKE_TESTS)
+        for ech in ("false", "true"):
+            for hrr in ("false", "true"):
+                self.assertIn(f"TestDecResumptionECH/ff00/ECH={ech}/HRR={hrr}",
+                              stack_check.HANDSHAKE_TESTS)
+
     def test_go_json_keeps_terminal_results_only(self):
         events = [{"Action": "run", "Test": "TestBogoSuite/one"},
                   {"Action": "output", "Output": "diagnostic"},

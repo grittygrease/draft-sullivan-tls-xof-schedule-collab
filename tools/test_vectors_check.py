@@ -1,15 +1,41 @@
 """Regression tests for the appendix comparison used by vectors-check."""
 from pathlib import Path
+import contextlib
+import io
 import json
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import vectors_check
 
 
+class GeneratorVectorTests(unittest.TestCase):
+    def test_every_header_starts_a_new_block(self):
+        text = ("==== TLS13_TURBOSHAKE256 ====\nTH_CH: abcd\n"
+                "==== DUPLEX ====\nTH_CH: 1234\n"
+                "==== FUTURE PROFILE ====\nTH_CH: 5678\n")
+        self.assertEqual(vectors_check.from_generator(text), {
+            ("TLS13_TURBOSHAKE256", "TH_CH"): "abcd",
+            ("DUPLEX", "TH_CH"): "1234",
+            ("FUTURE PROFILE", "TH_CH"): "5678",
+        })
+
+    def test_duplicate_generator_value_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "duplicate.*DUPLEX.*TH_CH"):
+            vectors_check.from_generator("==== DUPLEX ====\nTH_CH: abcd\nTH_CH: abcd\n")
+
+
 class StackVectorTests(unittest.TestCase):
+    def test_go_stack_accepts_duplex_profile(self):
+        text = json.dumps({"profiles": [{"profile": "DUPLEX", "vectors": [
+            {"name": "c_hs_traffic", "output": "abcd"}]}]})
+        self.assertEqual(vectors_check.from_go_stack(text), {
+            ("DUPLEX", "c_hs_traffic"): "abcd",
+        })
+
     def go_text(self, vectors):
         return json.dumps({"profiles": [{"profile": "TLS13_SHAKE256",
                                          "vectors": vectors}]})
@@ -89,6 +115,27 @@ class DraftVectorTests(unittest.TestCase):
             ("TLS13_TURBOSHAKE256", "TH_CH"): "abcd",
         })
 
+    def test_duplex_anchor_selects_its_own_block(self):
+        for content in ("TH_CH: 1234", "TH_CH:\n  1234"):
+            with self.subTest(content=content):
+                text = (self.block(profile="TLS13_TURBOSHAKE256")
+                        + "\n## Duplex Test Vectors {#duplex-vectors}\n\n~~~~\n"
+                        + content + "\n~~~~\n")
+                self.assertEqual(vectors_check.from_draft(text), {
+                    ("TLS13_TURBOSHAKE256", "TH_CH"): "abcd",
+                    ("DUPLEX", "TH_CH"): "1234",
+                })
+
+    def test_duplex_inline_values_after_anchor(self):
+        text = ("## Test Vectors {#duplex-vectors}\n\nTH_CH: abcd\n"
+                "\n# Next appendix\nTH_CH: 1234\n")
+        self.assertEqual(vectors_check.from_draft(text), {("DUPLEX", "TH_CH"): "abcd"})
+
+    def test_duplicate_duplex_value_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "duplicate.*DUPLEX.*TH_CH"):
+            vectors_check.from_draft("## Vectors {#duplex-vectors}\n~~~~\n"
+                                     "TH_CH: abcd\nTH_CH: abcd\n~~~~\n")
+
     def test_cli_rejects_duplicate_even_when_last_value_matches(self):
         with tempfile.TemporaryDirectory() as tmp:
             draft = Path(tmp) / "draft.md"
@@ -105,6 +152,76 @@ class DraftVectorTests(unittest.TestCase):
         self.assertIn("TLS13_SHAKE256", result.stderr)
         self.assertIn("TH_CH", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
+
+
+class DuplexComparisonTests(unittest.TestCase):
+    xof = "==== TLS13_TURBOSHAKE256 ====\nTH_CH: abcd\n"
+    duplex = "==== DUPLEX ====\nTH_CH: 1234\n"
+    draft_xof = "## TLS13_TURBOSHAKE256 Vectors\n~~~~\nTH_CH:\n  abcd\n~~~~\n"
+    draft_duplex = "## Duplex Vectors {#duplex-vectors}\n~~~~\nTH_CH: 1234\n~~~~\n"
+
+    def check(self, go, py, draft, optional=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = [Path(tmp) / name for name in ("go.txt", "py.txt", "draft.md")]
+            for path, text in zip(paths, (go, py, draft)):
+                path.write_text(text)
+            argv = ["vectors_check.py", "--go-out", str(paths[0]),
+                    "--py-out", str(paths[1]), "--draft", str(paths[2])]
+            output = io.StringIO()
+            with patch.object(sys, "argv", argv), \
+                    patch.object(vectors_check, "optional_sources", return_value=optional or {}), \
+                    contextlib.redirect_stdout(output):
+                result = vectors_check.main()
+            return result, output.getvalue()
+
+    def test_separate_duplex_summary_and_xof_only_rust(self):
+        result, output = self.check(self.xof + self.duplex, self.xof + self.duplex,
+                                    self.draft_xof + self.draft_duplex,
+                                    {"Go TLS stack": {("TLS13_TURBOSHAKE256", "TH_CH"): "abcd",
+                                                      ("DUPLEX", "TH_CH"): "1234"},
+                                     "Rust (altkdf-rs)": {("TLS13_TURBOSHAKE256", "TH_CH"): "abcd"}})
+        self.assertEqual(result, 0, output)
+        self.assertIn("Go, Python, Go TLS stack, Rust (altkdf-rs) and the appendix agree on all 1 values", output)
+        self.assertIn("DUPLEX: Go, Python, Go TLS stack and the appendix agree on all 1 values", output)
+
+    def test_installed_go_stack_must_match_duplex(self):
+        for duplex in ({}, {("DUPLEX", "TH_CH"): "5678"}):
+            with self.subTest(duplex=duplex):
+                result, output = self.check(self.xof + self.duplex, self.xof + self.duplex,
+                                            self.draft_xof + self.draft_duplex,
+                                            {"Go TLS stack": {
+                                                ("TLS13_TURBOSHAKE256", "TH_CH"): "abcd", **duplex}})
+                self.assertEqual(result, 1, output)
+                self.assertIn("DUPLEX TH_CH: Go TLS stack=", output)
+
+    def test_missing_duplex_appendix_is_a_failure_with_xof_agreement(self):
+        result, output = self.check(self.xof + self.duplex, self.xof + self.duplex, self.draft_xof)
+        self.assertEqual(result, 1, output)
+        self.assertIn("agree on all 1 values", output)
+        self.assertIn("DUPLEX: 1 values; comparison failed", output)
+        self.assertIn("DUPLEX TH_CH", output)
+        self.assertIn("appendix=(missing)", output)
+
+    def test_missing_duplex_generator_is_a_failure(self):
+        result, output = self.check(self.xof + self.duplex, self.xof,
+                                    self.draft_xof + self.draft_duplex)
+        self.assertEqual(result, 1, output)
+        self.assertIn("DUPLEX TH_CH", output)
+        self.assertIn("Python=(missing)", output)
+
+    def test_duplex_cannot_be_absent_everywhere(self):
+        result, output = self.check(self.xof, self.xof, self.draft_xof)
+        self.assertEqual(result, 1, output)
+        self.assertIn("DUPLEX", output)
+        self.assertIn("missing", output)
+
+    def test_duplex_mismatch_is_reported_under_duplex(self):
+        result, output = self.check(self.xof + self.duplex,
+                                    self.xof + self.duplex.replace("1234", "5678"),
+                                    self.draft_xof + self.draft_duplex)
+        self.assertEqual(result, 1, output)
+        self.assertIn("DUPLEX TH_CH: Python=5678 appendix=1234", output)
+        self.assertIn("agree on all 1 values", output)
 
 
 if __name__ == "__main__":

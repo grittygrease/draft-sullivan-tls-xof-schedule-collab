@@ -5,8 +5,11 @@ The Go generator (tools/go) and the Python verifier (tools/pyverify) each
 print every appendix value as "name: hex" under a "==== PROFILE ===="
 header.  This script runs both, reads all per-profile vector blocks of the
 draft's Test Vectors appendix, and compares every value by profile and name.
-The patched Go TLS stack and altkdf-rs are also run when installed in .stack;
-see tools/stack/README.md. The two in-tree generators remain required.
+The DUPLEX block is compared separately between Go, Python, the installed
+Go TLS stack and the draft's {#duplex-vectors} section. The patched Go TLS
+stack and altkdf-rs also run the XOF profiles when installed in .stack;
+see tools/stack/README.md.
+The two in-tree generators remain required, including their DUPLEX blocks.
 
 Usage: vectors_check.py [--draft FILE] [--go-out FILE] [--py-out FILE]
 With no --go-out or --py-out, the generators are run here.
@@ -26,7 +29,8 @@ from stack_check import README, STACK, go_environment
 
 HERE = pathlib.Path(__file__).resolve().parent
 DRAFT = HERE.parent / "draft-sullivan-tls-xof-schedule.md"
-PROFILE = re.compile(r"^=+ (TLS13_\w+) =+$")
+PROFILE = re.compile(r"^=+ (.+?) =+$")
+VALUE = re.compile(r"^(.*?):\s+([0-9a-f]+)$")
 
 
 def from_generator(text):
@@ -37,9 +41,12 @@ def from_generator(text):
         if m:
             prof = m.group(1)
             continue
-        m = re.match(r"^(.*?):\s+([0-9a-f]+)$", line)
+        m = VALUE.match(line)
         if prof and m:
-            out[(prof, m.group(1).strip())] = m.group(2)
+            key = (prof, m.group(1).strip())
+            if key in out:
+                raise ValueError(f"duplicate generator vector: {key[0]} {key[1]}")
+            out[key] = m.group(2)
     return out
 
 
@@ -56,10 +63,24 @@ def from_draft(text):
             m = re.fullmatch(r"## (TLS13_\w+) Vectors", line)
             if m:
                 prof = m.group(1)
+            elif re.fullmatch(r"#{1,6} .*\{#duplex-vectors\}", line):
+                prof = "DUPLEX"
             elif re.match(r"#{1,6} ", line):
                 prof = None
-            continue
+            if prof != "DUPLEX":
+                continue
         if prof is None or not line.strip() or line.startswith("#"):
+            continue
+        # The duplex appendix uses the generators' inline "name: hex"
+        # form; also accept wrapped values as in the XOF appendix.
+        m = VALUE.match(line)
+        if prof == "DUPLEX" and m:
+            name = m.group(1).strip()
+            if (prof, name) in out:
+                raise ValueError(f"duplicate appendix vector: {prof} {name}")
+            out[(prof, name)] = m.group(2)
+            continue
+        if not fenced:
             continue
         if line.startswith("  "):
             out[(prof, name)] += line.strip()
@@ -72,7 +93,7 @@ def from_draft(text):
 
 
 def add_vector(out, profile, name, value):
-    if (not isinstance(profile, str) or not re.fullmatch(r"TLS13_\w+", profile)
+    if (not isinstance(profile, str) or not re.fullmatch(r"TLS13_\w+|DUPLEX", profile)
             or not isinstance(name, str) or not name
             or not isinstance(value, str) or not re.fullmatch(r"(?:[0-9a-f]{2})+", value)):
         raise ValueError("invalid stack vector profile, name or hex value")
@@ -157,16 +178,38 @@ def main():
         print(f"vectors-check: {e}", file=sys.stderr)
         return 1
 
+    xof_draft = {k: v for k, v in draft.items() if k[0] != "DUPLEX"}
     bad = [error for name, values in sources.items()
-           for error in compare(name, values, "appendix", draft)]
-    if not draft:
-        bad.append("  no vector blocks found in the draft")
+           for error in compare(name, {k: v for k, v in values.items() if k[0] != "DUPLEX"},
+                                "appendix", xof_draft)]
+    if not xof_draft:
+        bad.append("  no XOF vector blocks found in the draft")
+    if not bad:
+        print(f"vectors-check: {', '.join(sources)} and the appendix agree on all "
+              f"{len(xof_draft)} values")
+
+    # An installed Go stack must supply DUPLEX; altkdf-rs remains XOF-only.
+    # Require values even if every participating source omits the block.
+    duplex_sources = {name: {k: v for k, v in sources[name].items() if k[0] == "DUPLEX"}
+                      for name in ("Go", "Python", "Go TLS stack") if name in sources}
+    duplex_draft = {k: v for k, v in draft.items() if k[0] == "DUPLEX"}
+    duplex_bad = [error for name, values in duplex_sources.items()
+                  for error in compare(name, values, "appendix", duplex_draft)]
+    duplex_bad.extend(compare("Go", duplex_sources["Go"], "Python", duplex_sources["Python"]))
+    for name, values in {**duplex_sources, "appendix": duplex_draft}.items():
+        if not values:
+            duplex_bad.append(f"  DUPLEX: {name} values missing")
+    if not duplex_bad:
+        print(f"vectors-check: DUPLEX: {', '.join(duplex_sources)} and the appendix agree on all "
+              f"{len(duplex_draft)} values")
+    else:
+        count = len(set(duplex_draft).union(*duplex_sources.values()))
+        print(f"vectors-check: DUPLEX: {count} values; comparison failed")
+    bad.extend(duplex_bad)
     if bad:
         print(f"vectors-check: {len(bad)} mismatch(es)")
         print("\n".join(bad))
         return 1
-    print(f"vectors-check: {', '.join(sources)} and the appendix agree on all "
-          f"{len(draft)} values")
     return 0
 
 

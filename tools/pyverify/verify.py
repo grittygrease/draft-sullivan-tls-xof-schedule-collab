@@ -7,8 +7,8 @@ standard for test vectors: a second implementation, written from the
 document, that reproduces every value byte for byte. A disagreement is a
 defect in the text, in one of the implementations, or in the vectors.
 
-The engine operations are plain functions over dictionaries holding a
-framed byte string and its context role; None marks an ended engine.
+The XOF engine wraps functions over dictionaries holding a framed byte
+string and its context role; None marks an ended engine.
 SHAKE256 comes from CPython's hashlib, which is
 an implementation independent of Go's. The Keccak permutation here is
 written from FIPS 202 and is checked against hashlib at 24 rounds before
@@ -118,6 +118,15 @@ def u16(n):
     return n.to_bytes(2, "big")
 
 
+def single_tail(label, l):
+    return frame(label) + frame(b"out_") + frame(u16(l))
+
+
+def multi_tail(specs):
+    return (frame(b"outs") + frame(u16(len(specs)))
+            + b"".join(single_tail(label, n) for label, n in specs))
+
+
 # ------------------------------------------------------------- Profiles
 
 class Profile:
@@ -137,6 +146,28 @@ class Profile:
     def mac(self, key, message, l):
         # MAC(key, message, L) = Final(Init(key), "mac", message, L)
         return final(self, init(key), b"mac", message, l)
+
+    def init(self):
+        return XOFEngine(self, init())
+
+    def init_dtls(self):
+        return XOFEngine(self, init(sl=DTLS_SCHEDULE_LABEL))
+
+    def from_secret(self, secret):
+        return XOFEngine(self, init(secret))
+
+    def from_secret_dtls(self, secret):
+        return XOFEngine(self, init(secret, DTLS_SCHEDULE_LABEL))
+
+    @property
+    def target_kdf(self):
+        return {"TLS13_SHAKE256": 0x0101, "TLS13_TURBOSHAKE256": 0x0100}[self.name]
+
+    def sequence(self, engine):
+        return _sequence(engine.state)
+
+    def residue(self, engine):
+        return self.sequence(engine)[-SECRET_LEN:]
 
 
 SHAKE256 = Profile("TLS13_SHAKE256", 24, True)
@@ -178,7 +209,7 @@ def derive(p, d, label, context=None, l=SECRET_LEN):
         raise ValueError("invalid output length")
     if context:
         seq += frame(d["ctag"]) + frame(context)
-    seq += frame(label) + frame(b"out_") + frame(u16(l))
+    seq += single_tail(label, l)
     return p.df(seq, l)
 
 
@@ -205,10 +236,7 @@ def derive_n(p, d, descriptors, context=None):
         raise ValueError("invalid individual or total output length")
     if context:
         prefix += frame(d["ctag"]) + frame(context)
-    terminal = frame(b"outs") + frame(u16(len(specs)))
-    terminal += b"".join(frame(label) + frame(b"out_") + frame(u16(n))
-                         for label, n in specs)
-    stream = p.df(prefix + terminal, sum(sizes))
+    stream = p.df(prefix + multi_tail(specs), sum(sizes))
     bounds = [0, *itertools.accumulate(sizes)]
     return tuple(stream[a:b] for a, b in zip(bounds, bounds[1:]))
 
@@ -234,14 +262,58 @@ def ratchet(p, d, descriptors=None):
     return successor if descriptors is None else (successor, *outputs)
 
 
+class XOFEngine:
+    """The dictionary XOF operations through the shared dec engine interface."""
+
+    def __init__(self, profile, state):
+        self.profile = profile
+        self.state = state
+
+    def absorb(self, tag, value):
+        absorb(self.state, tag, value)
+        return self
+
+    def clone(self):
+        return XOFEngine(self.profile, clone(self.state))
+
+    def derive(self, label, context=None, l=SECRET_LEN):
+        return derive(self.profile, self.state, label, context, l)
+
+    def derive_n(self, descriptors, context=None):
+        return derive_n(self.profile, self.state, descriptors, context)
+
+    def final(self, label, context=None, l=SECRET_LEN):
+        return final(self.profile, self.state, label, context, l)
+
+    def final_n(self, descriptors, context=None):
+        return final_n(self.profile, self.state, descriptors, context)
+
+    def ratchet(self, descriptors=None):
+        result = ratchet(self.profile, self.state, descriptors)
+        if descriptors is None:
+            return XOFEngine(self.profile, result)
+        successor, *outputs = result
+        return (XOFEngine(self.profile, successor), *outputs)
+
+
 # ---------------------------------------------------------------- Output
 
 def emit(p):
+    emit_vector_schedule(p, lambda name, v: print(f"{name + ':':<34} {v.hex()}"))
+
+
+def emit_vector_schedule(p, output=None):
+    """Run the common schedule through a profile's dec engine interface."""
+    values = {}
+
     def out(name, v):
-        print(f"{name + ':':<34} {v.hex()}")
+        values[name] = v
+        if output is not None:
+            output(name, v)
 
     def section(s):
-        print(f"\n# {s}")
+        if output is not None:
+            print(f"\n# {s}")
 
     th = p.th
 
@@ -268,34 +340,33 @@ def emit(p):
     out("TH_CF", th_cf)
 
     section("Early stage")
-    e = init()
-    out("Init() sequence", e["input"])
-    n = len(e["input"])
-    absorb(e, b"psk_", psk)
-    out('Absorb(E,"psk_",PSK) contributed', e["input"][n:])
+    e = p.init()
+    out("Init() sequence", p.sequence(e))
+    n = len(p.sequence(e))
+    e.absorb(b"psk_", psk)
+    out('Absorb(E,"psk_",PSK) contributed', p.sequence(e)[n:])
 
-    e0 = clone(e)
-    h, binder_key = ratchet(p, e, [(b"rbk", SECRET_LEN)])
-    c_e, early_exporter_secret = final_n(
-        p, e0, [(b"cet", SECRET_LEN), (b"ees", SECRET_LEN)], th_ch)
+    e0 = e.clone()
+    h, binder_key = e.ratchet([(b"rbk", SECRET_LEN)])
+    c_e, early_exporter_secret = e0.final_n([(b"cet", SECRET_LEN), (b"ees", SECRET_LEN)], th_ch)
     out("c_e_traffic", c_e)
     out("early_exporter_secret", early_exporter_secret)
     out("binder_key (rbk)", binder_key)
 
-    absent_e = init()
-    m = len(absent_e["input"])
-    absorb(absent_e, b"psk_", b"")
-    out('Absorb(E,"psk_","") contributed', absent_e["input"][m:])
+    absent_e = p.init()
+    m = len(p.sequence(absent_e))
+    absent_e.absorb(b"psk_", b"")
+    out('Absorb(E,"psk_","") contributed', p.sequence(absent_e)[m:])
 
     section("PSK binder")
-    bfk = final(p, init(binder_key), b"fin")
+    bfk = p.from_secret(binder_key).final(b"fin")
     out("finished_key (binder)", bfk)
     out("binder verify_data", p.mac(bfk, th_ch0, FLEN))
 
     section("External PSK binder")
-    external_e = absorb(init(), b"psk_", psk)
-    _, external_binder_key = ratchet(p, external_e, [(b"ebk", SECRET_LEN)])
-    external_finished_key = final(p, init(external_binder_key), b"fin")
+    external_e = p.init().absorb(b"psk_", psk)
+    _, external_binder_key = external_e.ratchet([(b"ebk", SECRET_LEN)])
+    external_finished_key = p.from_secret(external_binder_key).final(b"fin")
     out("binder_key (ebk)", external_binder_key)
     out("finished_key (external binder)", external_finished_key)
     out("external binder verify_data",
@@ -304,14 +375,15 @@ def emit(p):
     section("Handshake stage")
     # Appendix diagnostics inspect the seed in the successor's framed input;
     # residues are not outputs of the Ratchet interface.
-    out("residue E->H", h["input"][-SECRET_LEN:])
-    absorb(h, b"shs_", ss)
-    c_hs, s_hs = derive_n(p, h, [(b"cht", 64), (b"sht", 64)], th_sh)
+    if p.residue is not None:
+        out("residue E->H", p.residue(h))
+    h.absorb(b"shs_", ss)
+    c_hs, s_hs = h.derive_n([(b"cht", 64), (b"sht", 64)], th_sh)
     out("c_hs_traffic", c_hs)
     out("s_hs_traffic", s_hs)
 
     section("Finished")
-    handshake = {role: final_n(p, init(secret), [(b"fin", 64), (b"key", 28)])
+    handshake = {role: p.from_secret(secret).final_n([(b"fin", 64), (b"key", 28)])
                  for role, secret in (("client", c_hs), ("server", s_hs))}
     out("finished_key (server)", handshake["server"][0])
     out("server verify_data", p.mac(handshake["server"][0], th_pre_sf, FLEN))
@@ -321,11 +393,11 @@ def emit(p):
         out(f"key_block ({role} handshake)", handshake[role][1])
 
     section("Application stage")
-    t = ratchet(p, h)
-    out("residue H->T", t["input"][-SECRET_LEN:])
-    c_ap, s_ap, exporter_secret = derive_n(
-        p, t, [(b"cat", 64), (b"sat", 64), (b"exs", 64)], th_sf)
-    resumption_secret = derive(p, t, b"rss", th_cf)
+    t = h.ratchet()
+    if p.residue is not None:
+        out("residue H->T", p.residue(t))
+    c_ap, s_ap, exporter_secret = t.derive_n([(b"cat", 64), (b"sat", 64), (b"exs", 64)], th_sf)
+    resumption_secret = t.derive(b"rss", th_cf)
     del t
     out("c_ap_traffic", c_ap)
     out("s_ap_traffic", s_ap)
@@ -333,19 +405,19 @@ def emit(p):
     out("resumption_secret", resumption_secret)
 
     section("Record keys (Nk=16, Nn=12 of TLS_AES_128_GCM)")
-    application = {role: final_n(p, init(secret), [(b"upd", 64), (b"key", 28)])
+    application = {role: p.from_secret(secret).final_n([(b"upd", 64), (b"key", 28)])
                    for role, secret in (("client", c_ap), ("server", s_ap))}
     kb = application["client"][1]
     out("key_block", kb)
     out("write_key = key_block[0..16]", kb[:16])
     out("write_iv  = key_block[16..28]", kb[16:])
     out("key_block (server application)", application["server"][1])
-    out("key_block (early)", final(p, init(c_e), b"key", l=28))
+    out("key_block (early)", p.from_secret(c_e).final(b"key", l=28))
 
     section("Key update")
     out("app_traffic_secret_1", application["client"][0])
     out("server_app_traffic_secret_1", application["server"][0])
-    generation_one = {role: final_n(p, init(pair[0]), [(b"upd", 64), (b"key", 28)])
+    generation_one = {role: p.from_secret(pair[0]).final_n([(b"upd", 64), (b"key", 28)])
                       for role, pair in application.items()}
     for role, pair in generation_one.items():
         out(f"key_block ({role} generation 1)", pair[1])
@@ -354,21 +426,21 @@ def emit(p):
 
     section("Resumption")
     out("resumption_psk (nonce)",
-        final(p, init(resumption_secret), b"rsp", b"nonce"))
+        p.from_secret(resumption_secret).final(b"rsp", b"nonce"))
     out("resumption_psk (empty nonce)",
-        final(p, init(resumption_secret), b"rsp"))
+        p.from_secret(resumption_secret).final(b"rsp"))
 
     section("Exporters")
-    exporter_label_secret = final(p, init(exporter_secret), b"exl",
+    exporter_label_secret = p.from_secret(exporter_secret).final(b"exl",
                                   b"test label", SECRET_LEN)
-    early_exporter_label_secret = final(p, init(early_exporter_secret), b"exl",
+    early_exporter_label_secret = p.from_secret(early_exporter_secret).final(b"exl",
                                         b"test label", SECRET_LEN)
     out("exporter_label_secret", exporter_label_secret)
     out("TLS-Exporter (32 octets)",
-        final(p, init(exporter_label_secret), b"exp", th(b"test context"), 32))
+        p.from_secret(exporter_label_secret).final(b"exp", th(b"test context"), 32))
     out("early_exporter_label_secret", early_exporter_label_secret)
     out("early exporter (32 octets)",
-        final(p, init(early_exporter_label_secret), b"exp", th(b"test context"), 32))
+        p.from_secret(early_exporter_label_secret).final(b"exp", th(b"test context"), 32))
 
     section("PSK import")
     # RFC 9258 ImportedIdentity, TLS presentation language:
@@ -377,77 +449,71 @@ def emit(p):
     #   uint16 target_protocol;   0x0304 = TLS 1.3
     #   uint16 target_kdf;        PLACEHOLDER in Specification Required
     #                             space; must not be shipped.
-    target_kdf = {"TLS13_SHAKE256": 0x0101,
-                  "TLS13_TURBOSHAKE256": 0x0100}[p.name]
     ext = b"external psk identity"
     ii = (len(ext).to_bytes(2, "big") + ext
           + (0).to_bytes(2, "big")
           + (0x0304).to_bytes(2, "big")
-          + target_kdf.to_bytes(2, "big"))
+          + p.target_kdf.to_bytes(2, "big"))
     out("ImportedIdentity", ii)
-    ipsk = final(p, init(epsk), b"ipk", th(ii))
+    ipsk = p.from_secret(epsk).final(b"ipk", th(ii))
     out("ipsk (ipk)", ipsk)
 
     section("ECH acceptance confirmations")
-    ech = init(inner)
-    hrr_confirmation = final(p, clone(ech), b"hca",
+    ech = p.from_secret(inner)
+    hrr_confirmation = ech.clone().final(b"hca",
                              th(b"hrr_ech_conf_messages"), 8)
-    confirmation = final(p, ech, b"eca", th(b"ech_conf_messages"), 8)
+    confirmation = ech.final(b"eca", th(b"ech_conf_messages"), 8)
     out("accept_confirmation", confirmation)
     out("hrr_accept_confirmation", hrr_confirmation)
 
     section('DTLS 1.3 (schedule_label "dtls13")')
-    D = DTLS_SCHEDULE_LABEL
-    de = init(sl=D)
-    out("Init() sequence (DTLS)", de["input"])
-    absorb(de, b"psk_", psk)
-    dh, _ = ratchet(p, de, [(b"rbk", SECRET_LEN)])
-    absorb(dh, b"shs_", ss)
-    d_c_hs, _ = derive_n(p, dh, [(b"cht", 64), (b"sht", 64)], th_sh)
+    de = p.init_dtls()
+    out("Init() sequence (DTLS)", p.sequence(de))
+    de.absorb(b"psk_", psk)
+    dh, _ = de.ratchet([(b"rbk", SECRET_LEN)])
+    dh.absorb(b"shs_", ss)
+    d_c_hs, _ = dh.derive_n([(b"cht", 64), (b"sht", 64)], th_sh)
     out("c_hs_traffic (DTLS)", d_c_hs)
-    dt = ratchet(p, dh)
-    d_c_ap, _, _ = derive_n(p, dt, [(b"cat", 64), (b"sat", 64), (b"exs", 64)], th_sf)
+    dt = dh.ratchet()
+    d_c_ap, _, _ = dt.derive_n([(b"cat", 64), (b"sat", 64), (b"exs", 64)], th_sf)
     out("c_ap_traffic (DTLS)", d_c_ap)
-    _, dtls_key_block = final_n(p, init(d_c_ap, D), [(b"upd", 64), (b"key", 28)])
+    _, dtls_key_block = p.from_secret_dtls(d_c_ap).final_n([(b"upd", 64), (b"key", 28)])
     out("key_block (DTLS)", dtls_key_block)
-    out("sn_key (DTLS, Nk=16)", final(p, init(d_c_ap, D), b"snk", l=16))
-    out("sn_key (DTLS handshake, Nk=16)", final(p, init(d_c_hs, D), b"snk", l=16))
+    out("sn_key (DTLS, Nk=16)", p.from_secret_dtls(d_c_ap).final(b"snk", l=16))
+    out("sn_key (DTLS handshake, Nk=16)", p.from_secret_dtls(d_c_hs).final(b"snk", l=16))
 
     for name, components in [
             ("PSK-only", []),
             ("hybrid", [th(b"hybrid component 1"), th(b"hybrid component 2")])]:
         section(name)
-        early = absorb(init(), b"psk_", psk)
-        handshake, _ = ratchet(p, early, [(b"rbk", SECRET_LEN)])
+        early = p.init().absorb(b"psk_", psk)
+        handshake, _ = early.ratchet([(b"rbk", SECRET_LEN)])
         for component in components:
-            handshake = absorb(handshake, b"shs_", component)
-        c_hs, s_hs = derive_n(
-            p, handshake, [(b"cht", 64), (b"sht", 64)], th_sh)
+            handshake = handshake.absorb(b"shs_", component)
+        c_hs, s_hs = handshake.derive_n([(b"cht", 64), (b"sht", 64)], th_sh)
         out(f"c_hs_traffic ({name})", c_hs)
         out(f"s_hs_traffic ({name})", s_hs)
-        application = ratchet(p, handshake)
-        c_ap, _, _ = derive_n(
-            p, application, [(b"cat", 64), (b"sat", 64), (b"exs", 64)],
+        application = handshake.ratchet()
+        c_ap, _, _ = application.derive_n([(b"cat", 64), (b"sat", 64), (b"exs", 64)],
             th_sf)
         out(f"c_ap_traffic ({name})", c_ap)
 
     section("Imported PSK and no-PSK variants")
-    imported_h, imported_binder = ratchet(
-        p, absorb(init(), b"psk_", ipsk), [(b"ibk", SECRET_LEN)])
+    imported_h, imported_binder = p.init().absorb(b"psk_", ipsk).ratchet([(b"ibk", SECRET_LEN)])
     out("binder_key (ibk)", imported_binder)
-    imported_fk = final(p, init(imported_binder), b"fin")
+    imported_fk = p.from_secret(imported_binder).final(b"fin")
     out("finished_key (imported binder)", imported_fk)
     out("imported binder verify_data", p.mac(imported_fk, th_ch0, FLEN))
-    out("residue E->H (imported)", imported_h["input"][-SECRET_LEN:])
-    absorb(imported_h, b"shs_", ss)
-    imported_secrets = derive_n(
-        p, imported_h, [(b"cht", 64), (b"sht", 64)], th_sh)
+    if p.residue is not None:
+        out("residue E->H (imported)", p.residue(imported_h))
+    imported_h.absorb(b"shs_", ss)
+    imported_secrets = imported_h.derive_n([(b"cht", 64), (b"sht", 64)], th_sh)
     for role, value in zip(("c", "s"), imported_secrets):
         out(f"{role}_hs_traffic (imported)", value)
-    absent_h = ratchet(p, absent_e)
-    out("residue E->H (no PSK)", absent_h["input"][-SECRET_LEN:])
-    absent_secrets = derive_n(
-        p, absorb(absent_h, b"shs_", ss), [(b"cht", 64), (b"sht", 64)], th_sh)
+    absent_h = absent_e.ratchet()
+    if p.residue is not None:
+        out("residue E->H (no PSK)", p.residue(absent_h))
+    absent_secrets = absent_h.absorb(b"shs_", ss).derive_n([(b"cht", 64), (b"sht", 64)], th_sh)
     for role, value in zip(("c", "s"), absent_secrets):
         out(f"{role}_hs_traffic (no PSK)", value)
 
@@ -479,8 +545,8 @@ def emit(p):
     cv_body = u16(0x0807) + frame(bytes(64))
     certificate_verify = b"\x0f" + len(cv_body).to_bytes(3, "big") + cv_body
     def tls_exporter(label, context, length):
-        label_secret = final(p, init(exporter_secret), b"exl", label, SECRET_LEN)
-        return final(p, init(label_secret), b"exp", th(context), length)
+        label_secret = p.from_secret(exporter_secret).final(b"exl", label, SECRET_LEN)
+        return p.from_secret(label_secret).final(b"exp", th(context), length)
     hc = tls_exporter(
         b"EXPORTER-server authenticator handshake context", b"", SECRET_LEN)
     fk = tls_exporter(
@@ -498,10 +564,40 @@ def emit(p):
     empty_cert = bytes.fromhex("0b00000400000000")
     out("Finished (empty authenticator)",
         p.mac(fk, th(hc + b"CertificateRequest" + empty_cert), FLEN))
+    return values
 
 
-if __name__ == "__main__":
+def main(argv=None):
+    import argparse
+    import json
+    import os
+    import sys
+
+    # "python -I verify.py" leaves this directory off sys.path. duplex.py
+    # imports this module's Keccak and framing, so give it this instance.
+    sys.modules.setdefault("verify", sys.modules[__name__])
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import duplex
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--duplex-trace", metavar="PATH",
+                    help="write the duplex per-call trace as JSON to PATH")
+    args = ap.parse_args(argv)
     _selftest()
     for prof in (SHAKE256, TURBOSHAKE256):
         print(f"\n================ {prof.name} ================")
         emit(prof)
+    # The duplex instantiation (appendix "A Duplex Instantiation"), on the
+    # TLS13_TURBOSHAKE256 block's names and stated inputs. TranscriptHash
+    # stays TLS13_TURBOSHAKE256's, since it is not the dec engine.
+    print("\n================ DUPLEX ================")
+    duplex.emit_duplex(TURBOSHAKE256.th,
+                       lambda name, v: print(f"{name + ':':<34} {v.hex()}"))
+    if args.duplex_trace:
+        with open(args.duplex_trace, "w") as f:
+            json.dump(duplex.duplex_trace(TURBOSHAKE256.th), f, indent=1)
+            f.write("\n")
+
+
+if __name__ == "__main__":
+    main()

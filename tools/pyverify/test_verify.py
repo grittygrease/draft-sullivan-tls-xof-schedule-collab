@@ -8,6 +8,25 @@ import verify
 
 
 class EngineLifecycleTests(unittest.TestCase):
+    def test_profile_engine_matches_dictionary_api(self):
+        for profile in (verify.SHAKE256, verify.TURBOSHAKE256):
+            with self.subTest(profile=profile.name):
+                self.assertTrue(callable(getattr(profile, "from_secret", None)))
+                engine = profile.from_secret(b"secret")
+                reference = verify.init(b"secret")
+                specs = [(b"fin", 64), (b"key", 28)]
+                self.assertEqual(profile.sequence(engine), reference["input"])
+                self.assertEqual(engine.clone().final_n(specs),
+                                 verify.final_n(profile, verify.clone(reference), specs))
+                successor, binder = engine.ratchet([(b"rbk", 64)])
+                expected, expected_binder = verify.ratchet(
+                    profile, reference, [(b"rbk", 64)])
+                self.assertEqual(binder, expected_binder)
+                self.assertEqual(successor.final(b"rss", b"checkpoint"),
+                                 verify.final(profile, expected, b"rss", b"checkpoint"))
+                with self.assertRaisesRegex(RuntimeError, "ended"):
+                    engine.absorb(tag=b"shs_", value=b"later")
+
     def test_retired_engines_reject_every_operation(self):
         for profile in (verify.SHAKE256, verify.TURBOSHAKE256):
             endings = {

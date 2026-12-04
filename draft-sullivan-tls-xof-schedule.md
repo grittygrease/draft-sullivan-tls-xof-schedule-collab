@@ -2276,10 +2276,10 @@ depends on the PSK's min-entropy ({{psk-entropy}}):  a low-entropy
 external PSK earns no forward secrecy there from that boundary alone.  A
 PSK-only handshake absorbs no asymmetric shared secret at all
 ({{absent-empty}}), so every boundary has the same PSK-entropy
-limitation.  The duplex sketch continues the state instead of reseeding
-from a squeeze.  It ends a Ratchet on an engine that holds a secret with
-calls of its own ({{duplex-boundaries}}), and has the same PSK-entropy
-limitation.
+limitation.  The duplex instantiation continues the state instead of
+reseeding from a squeeze.  It ends a Ratchet on an engine that holds a
+secret with calls of its own ({{duplex-boundaries}}), and has the same
+PSK-entropy limitation.
 
 The one-wayness argument is conditional on erasing the old trunk.  The
 squeeze does not erase it.
@@ -2383,7 +2383,7 @@ the XOF instantiation of {{xof-instantiation}}.  Both profiles share
 this schedule and differ only in the underlying permutation, so the
 comparison applies equally to TLS13_TURBOSHAKE256 and TLS13_SHAKE256,
 and the figure labels the dec engine side generically.
-{{duplex-instantiation}} gives counts for the duplex sketch.
+{{duplex-instantiation}} gives counts for the duplex instantiation.
 
 ~~~ aasvg
  RFC 9846 and RFC 9258            This document,
@@ -3264,30 +3264,72 @@ c_ap_traffic (hybrid):
 
 # A Duplex Instantiation {#duplex-instantiation}
 
-This appendix is non-normative.  It sketches a second instantiation of
-{{dec-interface}} to show what the interface allows and what that would
-cost.
-
-The sketch is not an interoperable profile.  Its trailer values, its
-encoding of chunked inputs, and test vectors are not defined.  This
-document does not show that it provides the guarantees of
-{{dec-interface}}.  A profile built on it would also need its own
-argument for separation from TranscriptHash and from
-TLS13_TURBOSHAKE256, which uses the same function
-({{domain-separation}}, {{profile-separation}}).
+This appendix is non-normative.  It defines a second instantiation of
+{{dec-interface}}, with test vectors, to show what the interface allows
+and what that costs.  It has no code point.  This document does not
+show that it provides the guarantees of {{dec-interface}}.
 
 ## Construction
 
 The engine is the overwrite duplex of {{DHMVV25}}, Section 8, without a
-key, with the input chunking and counter-mode output of FlightDeck
-{{DMV26}}.  At capacity 512, each underlying call takes up to 128 octets
-of input and returns up to 128 octets.
+key, on Keccak-p\[1600,12\] at capacity 512, with the counter-mode
+output of FlightDeck {{DMV26}}.  Its state is 200 octets in the octet
+order of {{FIPS202}} and starts as all zeros.  {{duplex-state-figure}}
+shows its parts.
 
-By Lemma 2 of {{DHMVV25}}, each call's output is a TurboSHAKE256 output
-over an unambiguous encoding of the inputs before it.  The sketch
-therefore rests on the same primitive assumption as the
-TLS13_TURBOSHAKE256 profile.  Lemma 2 does not by itself give the
-guarantees of {{dec-interface}}.
+One underlying call takes a block B of at most 128 octets and a trailer
+value D:
+
+~~~ pseudocode
+call(B, D):
+  if len(B) == 128:
+    outer = B
+    p = 1
+  else:
+    outer = B || 0x01 || zeros up to 128 octets
+    p = 0
+  state[0..128] = outer
+  state[128..136] ^= trailer(D, p) || 0x00 x 6 || 0x80
+  state = Keccak-p[1600,12](state)
+~~~
+
+trailer(D, p) is D || p of {{DHMVV25}}, Section 4.1: it appends the bit
+p to the bit string that D encodes, as a value, not as octets.  With n
+the bit length of D minus one, trailer(D, p) is D + 2^n (1 + p), which
+the call writes as one octet.  Elsewhere in this appendix, || joins
+octet strings.
+
+An operation's input X is its pending input, then its context and tail,
+framed as in the XOF instantiation.  The operation makes one call per
+128-octet block of X.  Every block but the last passes D = 1, and the
+last passes D = trailer(E, 1), with E = 3 for Derive and DeriveN, 5 for
+Final and FinalN, 6 for a Ratchet's absorb-only and closing calls, and 9
+for a Ratchet's release call.  An empty X is one empty block.  This
+profile limits X to 8192 octets, FlightDeck's chunk size, and refuses a
+longer X, leaving the engine unchanged, so FlightDeck's chunking is not
+used.  Every input in {{duplex-cost}} and {{duplex-vectors}} fits.  A
+long exporter label or external PSK can exceed the limit, and this
+profile refuses such a call.
+
+| Call | D | Trailer byte, full block | Trailer byte, padded block |
+|---|---|---|---|
+| Last block, Derive or DeriveN | 7 | 15 | 11 |
+| Last block, Final or FinalN | 13 | 29 | 21 |
+| Last block, absorb-only or closing | 14 | 30 | 22 |
+| Last block, Ratchet release | 25 | 57 | 41 |
+| Any block before the last | 1 | 3 | 2 |
+| Counter block | 2 | 6 | 4 |
+{: #duplex-trailer-table title="Duplex Trailer Bytes"}
+
+By Lemma 2 of {{DHMVV25}}, the output of each underlying call is a
+TurboSHAKE256 output over a recursive encoding of that call's input
+history and trailers.  Its domain byte is that call's trailer byte.
+None of the bytes in {{duplex-trailer-table}} is 0x1F, the domain byte
+of TranscriptHash and of the TLS13_TURBOSHAKE256 profile
+({{turboshake-instantiation}}).  Their outputs and the duplex's
+therefore come from TurboSHAKE256 under different domain bytes, and the
+duplex uses the same TurboSHAKE256 primitive as that profile.  Lemma 2
+does not by itself give the guarantees of {{dec-interface}}.
 
 Native XOF APIs do not provide this construction yet.  It absorbs after
 squeezing, which the {{RFC9861}} and {{FIPS202}} interfaces do not offer
@@ -3300,7 +3342,9 @@ directly.
 ## Operations
 
 Each operation runs the pending input through the underlying calls it
-needs, as {{duplex-ops-table}} lists.  An operation with outputs
+needs, as {{duplex-ops-table}} lists, and consumes it.  The engine
+continues from the state its last block left.  Counter blocks run on
+clones of that state and leave it unchanged.  An operation with outputs
 releases a prefix of its output stream, and {{duplex-state-figure}}
 shows the state after such a call.  Its outer part is octets 0 to 127,
 and its inner part is the trailer position and the capacity.
@@ -3328,13 +3372,13 @@ and its inner part is the trailer position and the capacity.
 
 A Ratchet's outputs are short when they total at most 64 octets.  Its
 release call frames its descriptors as Derive or DeriveN would, without
-the "drv" descriptor of the XOF instantiation.  Every Ratchet with
-outputs in this document runs on an engine that holds a secret.  The
-first-block limits of {{duplex-ops-table}} apply to the total output of
-a DeriveN.  A DeriveN's outputs are cut in order from one stream: the
-first block, then FlightDeck's counter blocks in counter order.  Inputs
-longer than FlightDeck's 8192-octet chunk, such as a long external PSK,
-use its chunking.
+the "drv" descriptor of the XOF instantiation.  A Ratchet with outputs
+on an engine that holds no secret is refused.  The first-block limits of
+{{duplex-ops-table}} apply to the total output of a DeriveN.  A
+DeriveN's outputs are cut in order from one stream: the first block,
+then FlightDeck's counter blocks in counter order.  Counter block n, for
+n from 1, is one call on a clone of the state the first block left.  Its
+input is n as a 128-octet little-endian integer, under the value 2.
 
 An engine holds a secret once it has absorbed a secret input
 ({{dec-interface}}), including input still pending.  An engine that
@@ -3373,8 +3417,8 @@ its qualifications.
 
 ## Cost {#duplex-cost}
 
-{{duplex-count-table}} counts Keccak-p\[1600,12\] calls on a model of
-this sketch, with every Derive and Final on the duplex.  The workloads
+{{duplex-count-table}} counts the Keccak-p\[1600,12\] calls of this
+instantiation, with every Derive and Final on the duplex.  The workloads
 use a 64-octet PSK when present and a 32-octet shared secret, or two for
 the hybrid.
 
@@ -3391,10 +3435,276 @@ and its re-absorbed residues, which lengthen the calls after them.  In
 these workloads, the retained-secret derivations ({{expand-op}}) cost
 the same in both.  The Ratchet calls add one permutation at the binder
 Ratchet, whose release call is the first of its two, and two at the
-handshake Ratchet.  For these workloads, the sketch therefore costs the
-same as the XOF instantiation with a PSK and a single shared secret.  In
-them, without a PSK or with a hybrid key exchange, it saves two
-permutations.
+handshake Ratchet.  For these workloads, the duplex instantiation
+therefore costs the same as the XOF instantiation with a PSK and a
+single shared secret.  In them, without a PSK or with a hybrid key
+exchange, it saves two permutations.
 
 The other cost is FlightDeck's keyless form, which {{DMV26}} describes
 only in its closing paragraph.
+
+## Test Vectors {#duplex-vectors}
+
+These values use the stated inputs of {{test-vectors}}.  TranscriptHash
+stays TurboSHAKE256 under 0x1F for every input, including inputs that
+hold duplex outputs.  The TranscriptHash of each stated input and the
+five encodings ("Init() sequence", the two "Absorb" contributions,
+"ImportedIdentity", and "Init() sequence (DTLS)") are the
+TLS13_TURBOSHAKE256 values.  Every other value depends on the duplex,
+and the XOF instantiation's residues have no counterpart.
+ImportedIdentity keeps TLS13_TURBOSHAKE256's target_kdf, 0x0100.
+
+A duplex Derive continues its engine, so values derived on one engine
+depend on the order of its calls.  The vectors make each stage engine's
+calls in the order of the key schedule listing ({{dec-schedule}}), and
+take a value that shares an engine with another call from a Clone.
+
+~~~~
+# TranscriptHash of the stated inputs (also TranscriptHash vectors)
+TranscriptHash("psk"):
+  68ced33b52672668e960da11aa8a214f786ec8bba642feb48120b4c413de5992
+  50e219a151e0a33412fd20d408ff40e62484dbfebb9d513916d0ead5c3d6defe
+TranscriptHash("asymmetric ..."):
+  8903e4a30203a04f848773bd22e64268a9370acee1c87c935a552b8507dc47cd
+  95f15119ffeb5c3bc62a6f00a85d6e931b3c7c9bcb682bfd5c4b6500b4b6d21a
+TranscriptHash("epsk"):
+  9333fa09a9fb23511218694c6b44a83c3feaa1d7a644b3f745b4a198f6dadbd0
+  20b71a4286dbee2062369fc2580435ed1ec28c9a99a6e3398a469b50fb2f2bc1
+TH_CH0:
+  8ce8a28c96e1601c1aa8fcc4dcbe37ae1da39584a3d99b361923816b27acab85
+  aafa2fb99e9eec536e6d1d7a8326cf64e4fcff54094be16fae7f1f1e4862727d
+TH_CH:
+  4d04ddcadef309d940351efa0f8850bdb46bd500b81e38080a9ac7a15db5418a
+  b552c899797daa2eb2ee3fc9c841bb5186243053b5240a6887bc1d505ac43ff7
+TH_SH:
+  f7dd7e7ae81ce9c3e4a2b5b06ee80b7eb1134042cf26403135a0f79f478b5c25
+  673e7d9bc81fc5fa8eb8ebb62e55d65decd3ca80c3162e50b418951d15076f36
+TH_PRE_SF:
+  53c23a8f1bcd7cf6b0c9f98547f28a5b78a46993ed759c2d0c7f2ecd074a8d50
+  00f34e02ca2df1dd1457c19280aa7fa805bd98080d6f06a592ef82835ed94acc
+TH_SF:
+  a3e0515a234d20f5a35d4afe1f034327c45b0ac71275c2cddf8379fb9383d89a
+  82da608a7cd51a0c1ae5104772e80f814403dbb5ce6d365b958d00533af1a494
+TH_CF:
+  91779f45864417e2b1bc9799ca052341ae8e8879bae468c89b30e4de83d79c89
+  a486e8665aa763bc86b0802bd58b7868e30773fcde2aa5eff6cf17533e418515
+
+# Early stage
+Init() sequence:
+  0006746c73313320
+Absorb(E,"psk_",PSK) contributed:
+  000470736b5f004068ced33b52672668e960da11aa8a214f786ec8bba642feb4
+  8120b4c413de599250e219a151e0a33412fd20d408ff40e62484dbfebb9d5139
+  16d0ead5c3d6defe
+c_e_traffic:
+  119424a3c227269a9a1e8c4a55aa8d772c11f763605a3cc0b9f4aa0ee2a17bb9
+  5cbd566b03c47e2da976e62917a33306b6f310cfb246784291be762b16f8b654
+early_exporter_secret:
+  8a42b97e579519d797f84410cf5672264cc7efe73bcf4108d61db70c017d1827
+  1ddf97f6156635ab5564e639400671334f3c154b86fee397179c6f1705d5bff1
+binder_key (rbk):
+  dd2f78a638c9c0f98583ce0f4f5669e6db1f61b43e97bbd84e96e1728c8fcf5b
+  96ba08f7b27ba277e1d5f39eab268d4c80ae6db41e181bc8370f9efeb2b59fdf
+Absorb(E,"psk_","") contributed:
+  000470736b5f0000
+
+# PSK binder
+finished_key (binder):
+  bcfc238e55177b202329701dbdcc19f24f4189c189c638c24b6de0d5892e46c6
+  d5509320dd709f78faf449a9769c5d74797c9f45e1bf9b5f469f6631d73c4882
+binder verify_data:
+  251ea22ac8487fc0a911dd6947309a3ac80f0d560de8b97debaa6f50582a029b
+  7a453e39c094af9fc35d65b5dfee3ec6e23a058138befc3d6f61e329750e7b90
+
+# External PSK binder
+binder_key (ebk):
+  a1425df5416558430191549c030aff2451e4ea6398c628def491c4f2104a9298
+  61a5181d4b48be92b0c3ea4aa3766e0b45c1826e312c5768527f6a056d19cc11
+finished_key (external binder):
+  e183ce2b24ca8be482baf1c273be332627099e278979d222916416d1036cb296
+  d64a601327bcc7084c0f22f9021e1ae4de5193c16ecf2a9d7f8c437eb74d95e0
+external binder verify_data:
+  b822b9bb5bb73c9d81634339db3bfb94707961c201f538fbb8aea3a6544b9bbd
+  d14066d2400208e6dd1b8035a74572248b590b5962a25b44ca0e1369f4088228
+
+# Handshake stage
+c_hs_traffic:
+  dbc6938822d29c5961c16207392edb66c110fccc36425f2f8876aebe18c6cc70
+  5b8989ebde718ab448faae89277ade28f200cfdb141b2867e01a442476bf762e
+s_hs_traffic:
+  228d53f8be78513cff4719e65b17853a57d5ba5528ca2d02cb49e9ec6eeefd52
+  13c8604f09608ec4d331afbeac9a31ecea1645ac981b28266a50e94165b18fc4
+
+# Finished
+finished_key (server):
+  a05333de85aab7826fe314847f3a27684f078930024fe91fc25f4b85f79a50ec
+  131b058bf4dd693f83a677d9263a7b8946f0aca428d11069772efc94a43f1393
+server verify_data:
+  824fd8c761c1147a84553223548328dfd05a32a7689eca75a9c8f542ca0aa74a
+  aad85bf2622961a5522493e90d19678cc8153112199ae8183e31a7bf723e5f63
+finished_key (client):
+  3cfe49d96dc4dd0d8eb2385e6f8fc4df443a1680e5f1e1905e302149e6177e5c
+  75732217ddf587b6e5188381a4ec1b3127e86dda5cea7861b7bb1d5b454d95b9
+client verify_data:
+  74864e7a0165d33adb7d676e880b12ef4551d066c75e9677d571f523b91ad88a
+  f740d8f7159dabdb8fdae5864863bdf2831c8cb1ac35d800fd87d977d53733e0
+key_block (client handshake):
+  03186de5fd11074ba4b9bed16d1e6be9661bfb7c1578bc16b05314bb
+key_block (server handshake):
+  1d47ebf2c15d746fbc9f47a304f7cb0eef2acf6f32851b95ffd71d60
+
+# Application stage
+c_ap_traffic:
+  77ceb1e3e76550a0b5a8c5c10a19a2035ece0371f895d267e0900fc9e096ee02
+  5243d8f49c37089fe5ec40517d588f6ff224efc72eb6778686238222fbc42ed4
+s_ap_traffic:
+  f93f2bbc9c0843ac1a5faf05e1224395fec1e19d75f0fc66d53ff03d113e7ee0
+  7e59cc8ece7f62337dddaa7d24cad015e33f56ad9efde93476fb63acf53155cb
+exporter_secret:
+  1490be6dcd7cf9991c4eec4de979325c915d3500f02aef6da1878b281037522a
+  e27febf094b5efeb7c27afc3e8fc802b0552d66e10bbdf4e46e342c91b0f6556
+resumption_secret:
+  a5f816bfb0cc2e7687ab33bea7ca5f6ea99c22b11db1908ac8ccdacfbd4f6aaa
+  b4a8762f802c426f96856c6fcaa0cd2e5eebbd6ff7302f559cdde4d130dd0024
+
+# Record keys (Nk=16, Nn=12 of TLS_AES_128_GCM)
+key_block:
+  5d73440bdd3c6c6afc06b3b24b3ee8c5bc92290b0b7b3c5b4766389c
+write_key = key_block[0..16]:
+  5d73440bdd3c6c6afc06b3b24b3ee8c5
+write_iv  = key_block[16..28]:
+  bc92290b0b7b3c5b4766389c
+key_block (server application):
+  c5d65343464aacc837f7c7ab128249257e1c93e8b934c08e60967a04
+key_block (early):
+  b2418677491e5bb2d08762d3c9aa0806e20c228e40c7725b43cc4676
+
+# Key update
+app_traffic_secret_1:
+  a7542b1d544e52e04e198feaf753545d79e2066a3901f21cab69513eab590c70
+  28d3688f172658c4d6b45df572644062d381505d8eb245e5bc0461c33a73d5f8
+server_app_traffic_secret_1:
+  b9dfd58593abaf9c31ecdf9b4422441360f966c2045c039ddfad582ee03ba16a
+  c93cf64626284a2318fb14903aafd24857721e04d7cb9d48b923a706c9c9888e
+key_block (client generation 1):
+  f668cc1e34894846ba2b651b71e5b50636373ddac0fea7dd4b004a1a
+key_block (server generation 1):
+  13e9ded31d076f6d2e5e31281315804e295c23743e6e94dea04e14d8
+app_traffic_secret_2 (lookahead):
+  3c2c4ef1a7eaf575c5df10e69cddbc84d1a26b59af96fab089da551365f6f45a
+  c568c01c376b6cc1946cd54d127ca9b82297fee23c0c6a8b16dcc69fcab021ee
+server_app_traffic_secret_2 (lookahead):
+  cd3ec14321b6c79f5d57e35442ae4b5d9fb1b971a213404822bc756c9b3635d6
+  f5c5422fd4dccfe7bb32273d66935f723613cff4f8080128bb7f72fec3d28da7
+
+# Resumption
+resumption_psk (nonce):
+  e4491e0ccad480acde03533f1997dfc1cfcf56506fd28ce862e0326d55d05934
+  4019fffccde61e9e9f0aaba11f885c4cac8d64a6e710ad4ea9d29ee2c2bd2275
+resumption_psk (empty nonce):
+  c86fc1a69d2317a010135f00f720774116f764cc3cb3f1c78910ebc683aa6873
+  7bc1cf1a0d84b3f5de21d95755a8d590fc4eafb5c9dd95ceb4afc628f1b6f40b
+
+# Exporters
+exporter_label_secret:
+  c5d7deee4b8f8a8603c358162dc3f55d306da028b7e4a9d15f02c13deb3667ff
+  f0fef831e597e4d5b14ed2fb0cab8a91bfb8878575ac0fcaac561ad214461cca
+TLS-Exporter (32 octets):
+  de704e28cf2bd78361e5ccc8261d662f90899024fba8c329d9b09dd52bea4231
+early_exporter_label_secret:
+  be5ec54c5e603475fb76fc2194bb3f4bedf4acf300742e3468d42e20e9edd782
+  18dedd3d89abe05b3ac829e85cb6aecbc704f943e1d4287a10ba9ce5aa006a20
+early exporter (32 octets):
+  da265513fc7c57d674e64053e56e5861933f7cd6d07a9d35cd8f3b2b556b7eee
+
+# PSK import
+ImportedIdentity:
+  001565787465726e616c2070736b206964656e74697479000003040100
+ipsk (ipk):
+  be6d109a37c8e8ec577097b970b949b70d474dae813ce7e00c30aa1cd6b4c37d
+  50a7fa4c37e58807ce0a2158f36a6be738891a952be2c94f2d0567fc7e920cac
+
+# ECH acceptance confirmations
+accept_confirmation:
+  41ce97c31f0a0032
+hrr_accept_confirmation:
+  3c07adbaaf974ca3
+
+# DTLS 1.3 (schedule_label "dtls13")
+Init() sequence (DTLS):
+  000664746c733133
+c_hs_traffic (DTLS):
+  ab2430c657144cd4a6cdf442d7fb03c731524dbd7addd8173cc3234cbf7acf8e
+  577f942906660234c920693f72621ac032c84426c9fdd49be022c646fc05f592
+c_ap_traffic (DTLS):
+  abe5f554fc037140e9d0b8e79434db207d01ef93b0d1093ad9d67a90588a137d
+  ba5407392cd3e90eaa31e8bef7f19ba07efe2e6718eb0cc2d6f086b7637aeac8
+key_block (DTLS):
+  ed974b76fd15b0ff27a9e3e022751993c73a49c925b292060f56b884
+sn_key (DTLS, Nk=16):
+  5225949fa4ff34457463db6dea344cc8
+sn_key (DTLS handshake, Nk=16):
+  2888939d87eb4c723591731cb35a025e
+
+# Imported PSK and no-PSK variants
+binder_key (ibk):
+  3f61ecd4876e321b4f9e5c67c4189d2a1b6066d6037c5123d736fcc4c8556b62
+  fa6cf5d500fed8651b93eb96dec782296666dadb630fd1ebf8362e684cac991c
+finished_key (imported binder):
+  a4b9a54488205064213f903dad11346d7a907d47576bd17ec268ccbef6d8ff67
+  7f51b3f62f85e24e9a028c836af2518e7151f8a844f615c3d279c431d053b880
+imported binder verify_data:
+  7c2f87e48a4f394f4a59eff5b2b77dafd278cf01ffe3a06497329ae5aaa20a4f
+  59dd8c330885285a286d42add0ac34c0b55b9ebd6a7f4d204fc81989180f3109
+c_hs_traffic (imported):
+  0e4520e1abc1c775a9fbfc40be668edcb36bbc256a87e1ad9125c45083e42aff
+  9cc566fe7dc4c1d7a289a613e466e17f98729ce098509c151c3451498e01605b
+s_hs_traffic (imported):
+  38d7e2976630cc592fe0b106af8e493f939b64ff160bfb24e9504ef003a5f3d8
+  8b8cdb2ea8b3651a570768baf5fabe6136df4dd5d796b0728fc0fcb69c60eae0
+c_hs_traffic (no PSK):
+  547cffb82cd4d7d3d4f657c31967a903511e19f1c63767736a478e7c12673f83
+  8310ca48386f8bb1ddb8138a7b0973612e2d5e78d6cf2c58720e014dcf48eebc
+s_hs_traffic (no PSK):
+  4d9a17ef0a91dcebb49e7909f74253dbe1f365410cb687438b8d6661daf6d585
+  4e82b1bdba2177fa5e54582df48b3c625ccd03b348757d547be25dc94bec3018
+
+# Exported Authenticator (server)
+Handshake Context:
+  b420183ce6609a436877b2e3f033389aa3de550a3b51ebc55774c5d83f85431f
+  dd7fafb61fbe5fdcea7762c1b40193575a290683120b40c62f4b8833ea3b01aa
+Finished MAC Key:
+  74340ca3cac183f1946a939eae3638266bf5e30bac959be96716c2e04b76ef0f
+  5fbf91b8efadca86752bb6ecf2e9c02852aa9d4944559d2552c4b53246b14f70
+TranscriptHash(HC || Certificate):
+  fb134f50e83086ed0826a03205638f7feedde4eb7224d19c75d265b3c8fa30e6
+  6bf071ba10b560d64ce80634376f137e63b62aacc4d99199707ef548e03498e8
+Finished:
+  55478cd8d3108c27e814aa1ac4aed71e99710a75d0b51ac4e66a05f2b5024bbf
+  6875e353800ed4ce74ea3ac9a2c1f7a1dc41b7916e7d07567831eac0eebd9022
+Finished (empty authenticator):
+  616efdc5105b3b59e2ab9999478e1b603a26a05db3029cdd682d0a93823aa08f
+  cf96e562f0b1088b6090dfb5383012af7eade74db5d7342cfa1a5d2ada7649bd
+
+# PSK-only
+c_hs_traffic (PSK-only):
+  0c729003b195aba84985ae4843cb111be5ed0b35db50633bfa1304c87eff16e4
+  8c6e3055edb3997b4853aaf27f3be223ea8ec016c4b7b7241e2a0269371c8c41
+s_hs_traffic (PSK-only):
+  874c5bd905f68f7f258257dcc7f3b52d6a1383430e518a3a7a79274bfab03e3a
+  2cd0997726229c09d075c39f5a491749bcafb88d1c15493266148ede3ba1055f
+c_ap_traffic (PSK-only):
+  932637a63d3e53bdcb04cd0011f6988fc992b5af6f7580825ca3b33d31237423
+  beaca603e344389805217cfae6a513d21423c9e9d41e63fa4ce2c355630ff6bd
+
+# hybrid
+c_hs_traffic (hybrid):
+  020f9610ec8a0c9510703d0fb75de30f69b34f9b3b19243924796984ec1e63e5
+  d64acd0a123118c3752c347196acb2bf0a7ea14c0f083f05d5bdbcb368e37adf
+s_hs_traffic (hybrid):
+  26259a49d9199380a2de64a2ecdda0a1b0a032dcaa7211b28866a715b6cc073a
+  e187633896e4c3bffbad4c6501cf59f0560cba475e59da9e91629b71488b5108
+c_ap_traffic (hybrid):
+  fe36a11ef6f40a49d04bc0371f32f116656bf367c124b164de6b54ae8230361d
+  0f147373f3ab8bcf2ae39c1b10da25fd3ee38a3624fb0b88e447976f905d955d
+~~~~

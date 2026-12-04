@@ -41,10 +41,9 @@ index f6926f1..0c21e65 100644
  		autoSessionTicketKeys:               c.autoSessionTicketKeys,
  	}
 diff --git a/src/crypto/tls/conn.go b/src/crypto/tls/conn.go
-index cfadec6..cf68145 100644
 --- a/src/crypto/tls/conn.go
 +++ b/src/crypto/tls/conn.go
-@@ -11,6 +11,7 @@ import (
+@@ -11,6 +11,7 @@
  	"context"
  	"crypto/cipher"
  	"crypto/subtle"
@@ -52,18 +51,21 @@ index cfadec6..cf68145 100644
  	"crypto/x509"
  	"errors"
  	"fmt"
-@@ -71,6 +72,10 @@ type Conn struct {
- 	resumptionSecret []byte
- 	echAccepted      bool
- 
-+	// kdf selects the XOF KDF of draft-sullivan-tls-xof-schedule for record
+@@ -70,6 +71,13 @@
+	// or sending NewSessionTicket messages.
+	resumptionSecret []byte
+	echAccepted      bool
++
++	// kdf selects the dec KDF of draft-sullivan-tls-xof-schedule for record
 +	// keys and key updates, or nil for the RFC 8446 HKDF schedule.
 +	kdf *tls13dec.Profile
 +
- 	// ticketKeys is the set of active session ticket keys for this
- 	// connection. The first one is used to encrypt new tickets and
- 	// all are tried to decrypt tickets.
-@@ -182,6 +187,8 @@ type halfConn struct {
++	// scheduleOwner retires all dec stages created during the handshake.
++	scheduleOwner tls13ScheduleOwner
+
+	// ticketKeys is the set of active session ticket keys for this
+	// connection. The first one is used to encrypt new tickets and
+@@ -182,6 +187,8 @@
  
  	level         QUICEncryptionLevel // current QUIC encryption level
  	trafficSecret []byte              // current TLS 1.3 traffic secret
@@ -72,7 +74,7 @@ index cfadec6..cf68145 100644
  }
  
  type permanentError struct {
-@@ -227,10 +234,9 @@ func (hc *halfConn) changeCipherSpec() error {
+@@ -227,10 +234,9 @@
  // setTrafficSecret sets the traffic secret for the given encryption level. setTrafficSecret
  // should not be called directly, but rather through the Conn setWriteTrafficSecret and
  // setReadTrafficSecret wrapper methods.
@@ -84,24 +86,26 @@ index cfadec6..cf68145 100644
  	hc.cipher = suite.aead(key, iv)
  	clear(hc.seq[:])
  }
-@@ -1358,12 +1364,12 @@ func (c *Conn) handleKeyUpdate(keyUpdate *keyUpdateMsg) error {
+@@ -1358,12 +1364,12 @@
  			return nil
  		}
  
 -		newSecret := cipherSuite.nextTrafficSecret(c.out.trafficSecret)
 -		c.setWriteTrafficSecret(cipherSuite, QUICEncryptionLevelInitial, newSecret)
-+		newSecret := c.out.nextTrafficSecret
-+		c.setWriteTrafficSecret(cipherSuite, QUICEncryptionLevelApplication, newSecret)
- 	}
- 
+-	}
+-
 -	newSecret := cipherSuite.nextTrafficSecret(c.in.trafficSecret)
 -	if err := c.setReadTrafficSecret(cipherSuite, QUICEncryptionLevelInitial, newSecret, keyUpdate.updateRequested); err != nil {
++		newSecret := c.out.nextTrafficSecret
++		c.setWriteTrafficSecret(cipherSuite, QUICEncryptionLevelApplication, newSecret)
++	}
++
 +	newSecret := c.in.nextTrafficSecret
 +	if err := c.setReadTrafficSecret(cipherSuite, QUICEncryptionLevelApplication, newSecret, keyUpdate.updateRequested); err != nil {
  		return err
  	}
  
-@@ -1695,7 +1701,9 @@ func (c *Conn) setReadTrafficSecret(suite *cipherSuiteTLS13, level QUICEncryptio
+@@ -1695,7 +1701,9 @@
  		}
  		return errors.New("tls: handshake buffer not empty before setting read traffic secret")
  	}
@@ -112,21 +116,21 @@ index cfadec6..cf68145 100644
  	return nil
  }
  
-@@ -1703,5 +1711,7 @@ func (c *Conn) setReadTrafficSecret(suite *cipherSuiteTLS13, level QUICEncryptio
+@@ -1703,5 +1711,7 @@
  // being called at the same time as setReadTrafficSecret, the caller must ensure the call
  // to setWriteTrafficSecret happens first so any alerts are sent at the write level.
  func (c *Conn) setWriteTrafficSecret(suite *cipherSuiteTLS13, level QUICEncryptionLevel, secret []byte) {
 -	c.out.setTrafficSecret(suite, level, secret)
+-}
 +	next, key, iv := newTLS13Schedule(suite, c.kdf).trafficKey(secret, level)
 +	c.out.nextTrafficSecret = next
 +	c.out.setTrafficSecret(suite, level, secret, key, iv)
- }
++}
 diff --git a/src/crypto/tls/dec_evidence_test.go b/src/crypto/tls/dec_evidence_test.go
 new file mode 100644
-index 0000000..fdcdf59
 --- /dev/null
 +++ b/src/crypto/tls/dec_evidence_test.go
-@@ -0,0 +1,374 @@
+@@ -0,0 +1,390 @@
 +// Copyright 2026 The Go Authors. All rights reserved.
 +// Use of this source code is governed by a BSD-style
 +// license that can be found in the LICENSE file.
@@ -161,6 +165,7 @@ index 0000000..fdcdf59
 +	}{
 +		{"TurboSHAKE256", scheduleTLS13TurboSHAKE256, tls13dec.TurboSHAKE256},
 +		{"SHAKE256", scheduleTLS13SHAKE256, tls13dec.SHAKE256},
++		{"Duplex", scheduleTLS13Duplex, tls13dec.Duplex},
 +	} {
 +		t.Run(tc.name, func(t *testing.T) {
 +			var clientLog, serverLog bytes.Buffer
@@ -465,6 +470,7 @@ index 0000000..fdcdf59
 +	}{
 +		{"TurboSHAKE256", tls13dec.TurboSHAKE256},
 +		{"SHAKE256", tls13dec.SHAKE256},
++		{"Duplex", tls13dec.Duplex},
 +	} {
 +		p := tc.p
 +		d := &decSchedule{p: p}
@@ -487,9 +493,23 @@ index 0000000..fdcdf59
 +				t.Fatal("65536-byte exporter label accepted, want rejection")
 +			}
 +		})
-+		t.Run(tc.name+"/validLabel65535", func(t *testing.T) {
-+			if got, err := export(strings.Repeat("x", 65535), nil, 32); err != nil || len(got) != 32 {
-+				t.Fatalf("65535-byte exporter label = (%d bytes, %v), want success", len(got), err)
++		maxLabel := 65535
++		if p == tls13dec.Duplex {
++			maxLabel = 8089
++		}
++		t.Run(fmt.Sprintf("%s/validLabel%d", tc.name, maxLabel), func(t *testing.T) {
++			if got, err := export(strings.Repeat("x", maxLabel), nil, 32); err != nil || len(got) != 32 {
++				t.Fatalf("%d-byte exporter label = (%d bytes, %v), want success", maxLabel, len(got), err)
++			}
++		})
++		t.Run(fmt.Sprintf("%s/label%d", tc.name, maxLabel+1), func(t *testing.T) {
++			defer func() {
++				if r := recover(); r != nil {
++					t.Errorf("oversized exporter label panicked (%v), want an error", r)
++				}
++			}()
++			if _, err := export(strings.Repeat("x", maxLabel+1), nil, 32); err == nil {
++				t.Fatal("oversized exporter label accepted")
 +			}
 +		})
 +		for _, length := range []int{-1, 0, 65536} {
@@ -503,10 +523,9 @@ index 0000000..fdcdf59
 +}
 diff --git a/src/crypto/tls/dec_handshake_test.go b/src/crypto/tls/dec_handshake_test.go
 new file mode 100644
-index 0000000..366df22
 --- /dev/null
 +++ b/src/crypto/tls/dec_handshake_test.go
-@@ -0,0 +1,142 @@
+@@ -0,0 +1,141 @@
 +// Copyright 2026 The Go Authors. All rights reserved.
 +// Use of this source code is governed by a BSD-style
 +// license that can be found in the LICENSE file.
@@ -523,7 +542,7 @@ index 0000000..366df22
 +)
 +
 +func TestDecResumptionECH(t *testing.T) {
-+	for _, id := range []uint16{scheduleTLS13SHAKE256, scheduleTLS13TurboSHAKE256} {
++	for _, id := range []uint16{scheduleTLS13SHAKE256, scheduleTLS13TurboSHAKE256, scheduleTLS13Duplex} {
 +		for _, ech := range []bool{false, true} {
 +			for _, hrr := range []bool{false, true} {
 +				t.Run(fmt.Sprintf("%x/ECH=%v/HRR=%v", id, ech, hrr), func(t *testing.T) {
@@ -559,11 +578,10 @@ index 0000000..366df22
 +					}
 +					// A ticket's KDF cannot follow a changed offer, including
 +					// a transition back to the RFC 8446 schedule.
-+					other := scheduleTLS13SHAKE256
-+					if id == other {
-+						other = scheduleTLS13TurboSHAKE256
-+					}
-+					for _, profile := range []uint16{other, 0} {
++					for _, profile := range []uint16{scheduleTLS13SHAKE256, scheduleTLS13TurboSHAKE256, scheduleTLS13Duplex, 0} {
++						if profile == id {
++							continue
++						}
 +						client.scheduleProfiles = []uint16{profile}
 +						if profile == 0 {
 +							client.scheduleProfiles = nil
@@ -651,10 +669,9 @@ index 0000000..366df22
 +}
 diff --git a/src/crypto/tls/dec_negotiation_test.go b/src/crypto/tls/dec_negotiation_test.go
 new file mode 100644
-index 0000000..ba195e2
 --- /dev/null
 +++ b/src/crypto/tls/dec_negotiation_test.go
-@@ -0,0 +1,127 @@
+@@ -0,0 +1,128 @@
 +// Copyright 2026 The Go Authors. All rights reserved.
 +// Use of this source code is governed by a BSD-style
 +// license that can be found in the LICENSE file.
@@ -669,10 +686,10 @@ index 0000000..ba195e2
 +)
 +
 +// TestDecNegotiatedHandshake runs a full TLS 1.3 handshake in which the
-+// client offers a XOF KDF in schedule_profile, the server selects it in
-+// the cleartext ServerHello, and both sides run the XOF key schedule end to
++// client offers a dec KDF in schedule_profile, the server selects it in
++// the cleartext ServerHello, and both sides run the dec key schedule end to
 +// end: the Finished MACs verify (the handshake completes) and application
-+// data flows over XOF-derived record keys. It checks both profiles.
++// data flows over dec-derived record keys. It checks all three profiles.
 +func TestDecNegotiatedHandshake(t *testing.T) {
 +	for _, tc := range []struct {
 +		name string
@@ -681,6 +698,7 @@ index 0000000..ba195e2
 +	}{
 +		{"TurboSHAKE256", scheduleTLS13TurboSHAKE256, tls13dec.TurboSHAKE256},
 +		{"SHAKE256", scheduleTLS13SHAKE256, tls13dec.SHAKE256},
++		{"Duplex", scheduleTLS13Duplex, tls13dec.Duplex},
 +	} {
 +		t.Run(tc.name, func(t *testing.T) {
 +			clientConfig := testConfig.Clone()
@@ -783,7 +801,6 @@ index 0000000..ba195e2
 +	}
 +}
 diff --git a/src/crypto/tls/handshake_client.go b/src/crypto/tls/handshake_client.go
-index 7d4bd5b..a89cc06 100644
 --- a/src/crypto/tls/handshake_client.go
 +++ b/src/crypto/tls/handshake_client.go
 @@ -11,7 +11,6 @@ import (
@@ -802,15 +819,23 @@ index 7d4bd5b..a89cc06 100644
  	}
  
  	// The version at the beginning of the ClientHello was capped at TLS 1.2
-@@ -233,7 +233,7 @@ func (c *Conn) clientHandshake(ctx context.Context) (err error) {
- 		return err
- 	}
- 
+@@ -219,6 +219,7 @@
+ }
+
+ func (c *Conn) clientHandshake(ctx context.Context) (err error) {
++	defer c.scheduleOwner.beginHandshake()()
+	if c.config == nil {
+		c.config = defaultConfig()
+	}
+@@ -233,7 +233,7 @@
+		return err
+	}
+
 -	session, earlySecret, binderKey, err := c.loadSession(hello)
 +	session, earlySecret, err := c.loadSession(hello)
- 	if err != nil {
- 		return err
- 	}
+	if err != nil {
+		return err
+	}
 @@ -284,7 +284,7 @@ func (c *Conn) clientHandshake(ctx context.Context) (err error) {
  
  	if hello.earlyData {
@@ -922,51 +947,52 @@ index 7d4bd5b..a89cc06 100644
  		}
  
  		hello.sessionTicket = session.ticket
-@@ -443,26 +442,32 @@ func (c *Conn) loadSession(hello *clientHelloMsg) (
- 	// Check that the session ticket is not expired.
- 	if c.config.time().After(time.Unix(int64(session.useBy), 0)) {
- 		c.config.ClientSessionCache.Put(cacheKey, nil)
+@@ -443,26 +442,32 @@
+	// Check that the session ticket is not expired.
+	if c.config.time().After(time.Unix(int64(session.useBy), 0)) {
+		c.config.ClientSessionCache.Put(cacheKey, nil)
 -		return nil, nil, nil, nil
 +		return nil, nil, nil
- 	}
- 
- 	// In TLS 1.3 the KDF hash must match the resumed session. Ensure we
- 	// offer at least one cipher suite with that hash.
- 	cipherSuite := cipherSuiteTLS13ByID(session.cipherSuite)
- 	if cipherSuite == nil {
+	}
+
+	// In TLS 1.3 the KDF hash must match the resumed session. Ensure we
+	// offer at least one cipher suite with that hash.
+	cipherSuite := cipherSuiteTLS13ByID(session.cipherSuite)
+	if cipherSuite == nil {
 -		return nil, nil, nil, nil
 +		return nil, nil, nil
- 	}
- 	cipherSuiteOk := false
- 	for _, offeredID := range hello.cipherSuites {
- 		offeredSuite := cipherSuiteTLS13ByID(offeredID)
+	}
+	cipherSuiteOk := false
+	for _, offeredID := range hello.cipherSuites {
+		offeredSuite := cipherSuiteTLS13ByID(offeredID)
 -		if offeredSuite != nil && offeredSuite.hash == cipherSuite.hash {
 +		if offeredSuite != nil && (session.scheduleProfile != 0 || offeredSuite.hash == cipherSuite.hash) {
- 			cipherSuiteOk = true
- 			break
- 		}
- 	}
- 	if !cipherSuiteOk {
+			cipherSuiteOk = true
+			break
+		}
+	}
+	if !cipherSuiteOk {
 -		return nil, nil, nil, nil
+-	}
 +		return nil, nil, nil
- 	}
++	}
 +	if session.scheduleProfile != 0 &&
 +		(decProfileForKDF(session.scheduleProfile) == nil || !slices.Contains(hello.scheduleProfiles, session.scheduleProfile)) {
 +		return nil, nil, nil
 +	}
-+	earlySecret = newTLS13Schedule(cipherSuite, decProfileForKDF(session.scheduleProfile))
++	earlySecret = c.scheduleOwner.newSchedule(cipherSuite, decProfileForKDF(session.scheduleProfile))
 +	earlySecret.setPSK(session.secret)
- 
- 	if c.quic != nil {
- 		if c.quic.enableSessionEvents {
-@@ -488,14 +493,12 @@ func (c *Conn) loadSession(hello *clientHelloMsg) (
- 		obfuscatedTicketAge: uint32(ticketAge/time.Millisecond) + session.ageAdd,
- 	}
- 	hello.pskIdentities = []pskIdentity{identity}
+
+	if c.quic != nil {
+		if c.quic.enableSessionEvents {
+@@ -488,14 +493,12 @@
+		obfuscatedTicketAge: uint32(ticketAge/time.Millisecond) + session.ageAdd,
+	}
+	hello.pskIdentities = []pskIdentity{identity}
 -	hello.pskBinders = [][]byte{make([]byte, cipherSuite.hash.Size())}
 +	hello.pskBinders = [][]byte{make([]byte, earlySecret.secretLen())}
- 
- 	// Compute the PSK binders. See RFC 8446, Section 4.2.11.2.
+
+	// Compute the PSK binders. See RFC 8446, Section 4.2.11.2.
 -	earlySecret = tls13.NewEarlySecret(cipherSuite.hash.New, session.secret)
 -	binderKey = earlySecret.ResumptionBinderKey()
 -	transcript := cipherSuite.hash.New()
@@ -975,9 +1001,9 @@ index 7d4bd5b..a89cc06 100644
 +	transcript := earlySecret.newTranscript()
 +	if err := computeAndUpdatePSK(hello, transcript, earlySecret.resumptionBinder); err != nil {
 +		return nil, nil, err
- 	}
- 
- 	return
+	}
+
+	return
 @@ -1309,12 +1312,12 @@ func hostnameInSNI(name string) string {
  	return name
  }
@@ -994,7 +1020,6 @@ index 7d4bd5b..a89cc06 100644
  	return m.updateBinders(pskBinders)
  }
 diff --git a/src/crypto/tls/handshake_client_tls13.go b/src/crypto/tls/handshake_client_tls13.go
-index 6517776..3f8b64d 100644
 --- a/src/crypto/tls/handshake_client_tls13.go
 +++ b/src/crypto/tls/handshake_client_tls13.go
 @@ -8,9 +8,7 @@ import (
@@ -1007,55 +1032,57 @@ index 6517776..3f8b64d 100644
  	"crypto/rsa"
  	"crypto/subtle"
  	"errors"
-@@ -27,22 +25,21 @@ type clientHandshakeStateTLS13 struct {
- 	keyShareKeys *keySharePrivateKeys
- 
- 	session     *SessionState
+@@ -27,23 +25,23 @@
+	keyShareKeys *keySharePrivateKeys
+
+	session     *SessionState
 -	earlySecret *tls13.EarlySecret
 -	binderKey   []byte
 +	earlySecret tls13Schedule
- 
- 	certReq       *certificateRequestMsgTLS13
- 	usingPSK      bool
- 	sentDummyCCS  bool
- 	suite         *cipherSuiteTLS13
- 	transcript    hash.Hash
+
+	certReq       *certificateRequestMsgTLS13
+	usingPSK      bool
+	sentDummyCCS  bool
+	suite         *cipherSuiteTLS13
+	transcript    hash.Hash
 -	masterSecret  *tls13.MasterSecret
 +	masterSecret  tls13Schedule
- 	trafficSecret []byte // client_application_traffic_secret_0
- 
- 	echContext *echClientContext
+	trafficSecret []byte // client_application_traffic_secret_0
+
+	echContext *echClientContext
  }
- 
+
  // handshake requires hs.c, hs.hello, hs.serverHello, hs.keyShareKeys, and,
 -// optionally, hs.session, hs.earlySecret and hs.binderKey to be set.
 +// optionally, hs.session and hs.earlySecret to be set.
  func (hs *clientHandshakeStateTLS13) handshake() error {
- 	c := hs.c
- 
-@@ -62,14 +59,20 @@ func (hs *clientHandshakeStateTLS13) handshake() error {
- 		return err
- 	}
- 
++	defer hs.c.scheduleOwner.beginHandshake(hs.earlySecret, hs.masterSecret)()
+	c := hs.c
+
+	// The server must not select TLS 1.3 in a renegotiation. See RFC 8446,
+@@ -62,14 +59,20 @@
+		return err
+	}
+
 -	hs.transcript = hs.suite.hash.New()
 +	// Select the key schedule from ServerHello or HelloRetryRequest before
 +	// hashing the transcript or deriving handshake keys.
 +	kdf := decProfileForKDF(hs.serverHello.scheduleProfile)
-+	hs.masterSecret = newTLS13Schedule(hs.suite, kdf)
++	hs.masterSecret = c.scheduleOwner.newSchedule(hs.suite, kdf)
 +	c.kdf = kdf
 +
 +	hs.transcript = hs.masterSecret.newTranscript()
- 
- 	if err := transcriptMsg(hs.hello, hs.transcript); err != nil {
- 		return err
- 	}
- 
- 	if hs.echContext != nil {
+
+	if err := transcriptMsg(hs.hello, hs.transcript); err != nil {
+		return err
+	}
+
+	if hs.echContext != nil {
 -		hs.echContext.innerTranscript = hs.suite.hash.New()
 +		hs.echContext.innerTranscript = hs.masterSecret.newTranscript()
- 		if err := transcriptMsg(hs.echContext.innerHello, hs.echContext.innerTranscript); err != nil {
- 			return err
- 		}
+		if err := transcriptMsg(hs.echContext.innerHello, hs.echContext.innerTranscript); err != nil {
+			return err
+		}
 @@ -89,13 +92,7 @@ func (hs *clientHandshakeStateTLS13) handshake() error {
  		confTranscript.Write(hs.serverHello.original[:30])
  		confTranscript.Write(make([]byte, 8))
@@ -1180,6 +1207,14 @@ index 6517776..3f8b64d 100644
  				return err
  			}
  		} else {
+@@ -409,6 +445,7 @@
+ }
+
+ func (hs *clientHandshakeStateTLS13) processServerHello() error {
++	defer hs.c.scheduleOwner.finishStep(hs.earlySecret, hs.masterSecret)()
+	c := hs.c
+
+	if bytes.Equal(hs.serverHello.random, helloRetryRequestRandom) {
 @@ -453,12 +488,14 @@ func (hs *clientHandshakeStateTLS13) processServerHello() error {
  	if pskSuite == nil {
  		return c.sendAlert(alertInternalError)
@@ -1254,15 +1289,19 @@ index 6517776..3f8b64d 100644
  
  	return nil
  }
-@@ -809,7 +839,7 @@ func (hs *clientHandshakeStateTLS13) sendClientFinished() error {
- 	c := hs.c
- 
- 	finished := &finishedMsg{
+@@ -806,10 +838,11 @@
+ }
+
+ func (hs *clientHandshakeStateTLS13) sendClientFinished() error {
++	defer hs.c.scheduleOwner.finishStep(hs.masterSecret)()
+	c := hs.c
+
+	finished := &finishedMsg{
 -		verifyData: hs.suite.finishedHash(c.out.trafficSecret, hs.transcript),
 +		verifyData: hs.masterSecret.finished(c.out.trafficSecret, hs.transcript),
- 	}
- 
- 	if _, err := hs.c.writeHandshakeRecord(finished, hs.transcript); err != nil {
+	}
+
+	if _, err := hs.c.writeHandshakeRecord(finished, hs.transcript); err != nil {
 @@ -819,7 +849,7 @@ func (hs *clientHandshakeStateTLS13) sendClientFinished() error {
  	c.setWriteTrafficSecret(hs.suite, QUICEncryptionLevelApplication, hs.trafficSecret)
  
@@ -1385,7 +1424,6 @@ index aa0b7db..ff4690e 100644
  			// Ignore unknown extensions.
  			continue
 diff --git a/src/crypto/tls/handshake_server_tls13.go b/src/crypto/tls/handshake_server_tls13.go
-index b45d7cb..96a4192 100644
 --- a/src/crypto/tls/handshake_server_tls13.go
 +++ b/src/crypto/tls/handshake_server_tls13.go
 @@ -8,10 +8,8 @@ import (
@@ -1412,25 +1450,33 @@ index b45d7cb..96a4192 100644
  	trafficSecret   []byte // client_application_traffic_secret_0
  	transcript      hash.Hash
  	clientFinished  []byte
-@@ -196,7 +192,17 @@ func (hs *serverHandshakeStateTLS13) processClientHello() error {
- 	}
- 	c.cipherSuite = hs.suite.id
- 	hs.hello.cipherSuite = hs.suite.id
+@@ -65,6 +61,7 @@
+
+ func (hs *serverHandshakeStateTLS13) handshake() error {
+	c := hs.c
++	defer c.scheduleOwner.Close()
+
+	// For an overview of the TLS 1.3 handshake, see RFC 8446, Section 2.
+	if err := hs.processClientHello(); err != nil {
+@@ -196,7 +193,17 @@
+	}
+	c.cipherSuite = hs.suite.id
+	hs.hello.cipherSuite = hs.suite.id
 -	hs.transcript = hs.suite.hash.New()
 +
 +	// Select the KDF from the client's schedule_profile offer and send
 +	// the selection in ServerHello before deriving handshake keys.
 +	kdf, kdfCode := selectScheduleProfile(hs.clientHello.scheduleProfiles)
-+	hs.handshakeSecret = newTLS13Schedule(hs.suite, kdf)
++	hs.handshakeSecret = c.scheduleOwner.newSchedule(hs.suite, kdf)
 +	c.kdf = kdf
 +	if kdf != nil {
 +		hs.hello.scheduleProfile = kdfCode
 +		hs.hello.scheduleProfileSelected = true
 +	}
 +	hs.transcript = hs.handshakeSecret.newTranscript()
- 
- 	// First, if a post-quantum key exchange is available, use one. See
- 	// draft-ietf-tls-key-share-prediction-01, Section 4 for why this must be
+
+	// First, if a post-quantum key exchange is available, use one. See
+	// draft-ietf-tls-key-share-prediction-01, Section 4 for why this must be
 @@ -352,7 +358,8 @@ func (hs *serverHandshakeStateTLS13) checkForResumption() error {
  		}
  
@@ -1603,10 +1649,9 @@ index b45d7cb..96a4192 100644
  
 diff --git a/src/crypto/tls/internal/tls13dec/appendix_test.go b/src/crypto/tls/internal/tls13dec/appendix_test.go
 new file mode 100644
-index 0000000..1014a79
 --- /dev/null
 +++ b/src/crypto/tls/internal/tls13dec/appendix_test.go
-@@ -0,0 +1,200 @@
+@@ -0,0 +1,225 @@
 +// Copyright 2026 The Go Authors. All rights reserved.
 +// Use of this source code is governed by a BSD-style
 +// license that can be found in the LICENSE file.
@@ -1623,9 +1668,21 @@ index 0000000..1014a79
 +	"testing"
 +)
 +
-+// appendixValues drives the fork's production schedule with the appendix's
-+// stated inputs. The recording XOF observes Init/Absorb bytes and the
-+// actual ratchet outputs without changing the production code.
++// engineSequence observes framed input before any engine operation. XOF
++// engines retain it; duplex engines consume their pending input at use.
++func engineSequence(d Engine) []byte {
++	switch d := d.(type) {
++	case *xofEngine:
++		return d.x.(*recordingXOF).buf
++	case *duplexEngine:
++		return d.pending
++	default:
++		panic("unknown test engine")
++	}
++}
++
++// appendixValues drives the production schedule with the appendix's
++// stated inputs. Observation stays within the test, outside the schedule.
 +func appendixValues(profile *Profile) map[string][]byte {
 +	rec := &recorder{}
 +	p := shadowProfile(profile, rec)
@@ -1641,12 +1698,12 @@ index 0000000..1014a79
 +	}
 +	psk, shared := out[`TranscriptHash("psk")`], out[`TranscriptHash("asymmetric ...")`]
 +	e := NewEarlyStage(p, psk)
-+	seq := e.e.x.(*recordingXOF).buf
++	seq := engineSequence(e.e)
 +	out["Init() sequence"] = bytes.Clone(seq[:8])
 +	out[`Absorb(E,"psk_",PSK) contributed`] = bytes.Clone(seq[8:])
 +	empty := NewEarlyStage(p, nil)
-+	out[`Absorb(E,"psk_","") contributed`] = bytes.Clone(empty.e.x.(*recordingXOF).buf[8:])
-+	empty.e.destroy()
++	out[`Absorb(E,"psk_","") contributed`] = bytes.Clone(engineSequence(empty.e)[8:])
++	empty.Destroy()
 +	out["c_e_traffic"] = e.ClientEarlyTrafficSecret(out["TH_CH"])
 +	out["early_exporter_secret"] = e.EarlyExporterMasterSecret(out["TH_CH"])
 +	binder := func(e *EarlyStage, label, suffix, verify string) {
@@ -1657,10 +1714,12 @@ index 0000000..1014a79
 +		out[verify] = p.mac(fk, out["TH_CH0"], MACSize)
 +	}
 +	binder(e, "rbk", "binder", "binder verify_data")
-+	out["residue E->H"] = bytes.Clone(e.residue)
++	if profile != Duplex {
++		out["residue E->H"] = bytes.Clone(engineSequence(e.h)[16:80])
++	}
 +	external := NewEarlyStage(p, psk)
 +	binder(external, "ebk", "external binder", "external binder verify_data")
-+	external.destroy()
++	external.Destroy()
 +	h := e.Handshake(shared, out["TH_SH"])
 +	out["c_hs_traffic"], out["s_hs_traffic"] = h.ClientHandshakeTrafficSecret(), h.ServerHandshakeTrafficSecret()
 +	for _, side := range []string{"client", "server"} {
@@ -1675,7 +1734,9 @@ index 0000000..1014a79
 +	}
 +	a := h.Application(out["TH_SF"])
 +	// Application computes its tuple after the ratchet; observe the seeded trunk.
-+	out["residue H->T"] = bytes.Clone(a.t.x.(*recordingXOF).buf[16:80])
++	if profile != Duplex {
++		out["residue H->T"] = bytes.Clone(engineSequence(a.t)[16:80])
++	}
 +	out["c_ap_traffic"], out["s_ap_traffic"] = a.ClientApplicationTrafficSecret(), a.ServerApplicationTrafficSecret()
 +	out["exporter_secret"] = a.ExporterMasterSecret()
 +	out["resumption_secret"] = a.ResumptionMasterSecret(out["TH_CF"])
@@ -1698,6 +1759,7 @@ index 0000000..1014a79
 +	out["early_exporter_label_secret"] = p.expand(out["early_exporter_secret"], "exl", []byte("test label"), SecretSize)
 +	out["TLS-Exporter (32 octets)"] = p.Exporter(out["exporter_secret"], "test label", []byte("test context"), 32)
 +	out["early exporter (32 octets)"] = p.Exporter(out["early_exporter_secret"], "test label", []byte("test context"), 32)
++	// The duplex appendix deliberately retains target_kdf 0100 in this fixture.
 +	targetKDF := uint16(0x0100)
 +	if profile == SHAKE256 {
 +		targetKDF = 0x0101
@@ -1708,12 +1770,16 @@ index 0000000..1014a79
 +	out["ipsk (ipk)"] = p.ImportPSK(out[`TranscriptHash("epsk")`], id)
 +	ie := NewEarlyStage(p, out["ipsk (ipk)"])
 +	binder(ie, "ibk", "imported binder", "imported binder verify_data")
-+	out["residue E->H (imported)"] = bytes.Clone(ie.residue)
++	if profile != Duplex {
++		out["residue E->H (imported)"] = bytes.Clone(engineSequence(ie.h)[16:80])
++	}
 +	ih := ie.Handshake(shared, out["TH_SH"])
 +	out["c_hs_traffic (imported)"], out["s_hs_traffic (imported)"] = ih.ClientHandshakeTrafficSecret(), ih.ServerHandshakeTrafficSecret()
 +	ne := NewEarlyStage(p, nil)
 +	nh := ne.Handshake(shared, out["TH_SH"])
-+	out["residue E->H (no PSK)"] = bytes.Clone(nh.h.x.(*recordingXOF).buf[16:80])
++	if profile != Duplex {
++		out["residue E->H (no PSK)"] = bytes.Clone(engineSequence(nh.h)[16:80])
++	}
 +	out["c_hs_traffic (no PSK)"], out["s_hs_traffic (no PSK)"] = nh.ClientHandshakeTrafficSecret(), nh.ServerHandshakeTrafficSecret()
 +	random := make([]byte, 32)
 +	for i := range random {
@@ -1725,7 +1791,7 @@ index 0000000..1014a79
 +	dtls := *p
 +	dtls.scheduleLabel = "dtls13"
 +	de := NewEarlyStage(&dtls, psk)
-+	out["Init() sequence (DTLS)"] = bytes.Clone(de.e.x.(*recordingXOF).buf[:8])
++	out["Init() sequence (DTLS)"] = bytes.Clone(engineSequence(de.e)[:8])
 +	dh := de.Handshake(shared, out["TH_SH"])
 +	out["c_hs_traffic (DTLS)"] = dh.ClientHandshakeTrafficSecret()
 +	da := dh.Application(out["TH_SF"])
@@ -1764,8 +1830,8 @@ index 0000000..1014a79
 +	return out
 +}
 +
-+// The fixture is extracted verbatim from draft-current.md, all 81 values
-+// per profile. No generator implementation computes the expected values.
++// The fixture is extracted verbatim from the draft: 81 values per XOF
++// profile and 77 for Duplex. No generator computes the expected values.
 +func TestAppendixCurrent(t *testing.T) {
 +	b, err := os.ReadFile("testdata/appendix-current.json")
 +	if err != nil {
@@ -1775,14 +1841,18 @@ index 0000000..1014a79
 +	if err := json.Unmarshal(b, &want); err != nil {
 +		t.Fatal(err)
 +	}
-+	if len(want) != 2 {
-+		t.Fatal("expected both profiles")
++	if len(want) != 3 {
++		t.Fatal("expected all three profiles")
 +	}
-+	for _, p := range []*Profile{SHAKE256, TurboSHAKE256} {
++	for _, p := range []*Profile{SHAKE256, TurboSHAKE256, Duplex} {
 +		t.Run(profileNames[p], func(t *testing.T) {
 +			got := appendixValues(p)
-+			if len(got) != 81 || len(want[profileNames[p]]) != 81 {
-+				t.Fatalf("value counts: got %d, fixture %d; want 81", len(got), len(want[profileNames[p]]))
++			count := 81
++			if p == Duplex {
++				count = 77
++			}
++			if len(got) != count || len(want[profileNames[p]]) != count {
++				t.Fatalf("value counts: got %d, fixture %d; want %d", len(got), len(want[profileNames[p]]), count)
 +			}
 +			for _, name := range slices.Sorted(maps.Keys(want[profileNames[p]])) {
 +				expected, err := hex.DecodeString(want[profileNames[p]][name])
@@ -1809,23 +1879,15 @@ index 0000000..1014a79
 +}
 diff --git a/src/crypto/tls/internal/tls13dec/dec.go b/src/crypto/tls/internal/tls13dec/dec.go
 new file mode 100644
-index 0000000..730cbb1
 --- /dev/null
 +++ b/src/crypto/tls/internal/tls13dec/dec.go
-@@ -0,0 +1,292 @@
+@@ -0,0 +1,333 @@
 +// Copyright 2026 The Go Authors. All rights reserved.
 +// Use of this source code is governed by a BSD-style
 +// license that can be found in the LICENSE file.
 +
-+// Package tls13dec implements the dec engine-based key schedule shared by
-+// both schedule profiles of draft-sullivan-tls-xof-schedule. Both
-+// profiles express the key schedule as a dec engine and differ only
-+// in the underlying permutation: TLS13_TURBOSHAKE256 uses TurboSHAKE256
-+// (12-round Keccak-p[1600,12]) and TLS13_SHAKE256 uses SHAKE256
-+// (24-round Keccak-f[1600]). The dec engine operations (Init/Absorb/Derive/
-+// DeriveN/Ratchet), the stage schedule, the retained-secret expansion,
-+// the 64-octet transcript hash, and the Derive-based Finished/binder
-+// MAC are defined once here and parameterized by a Profile.
++// Package tls13dec implements the dec engine-based TLS key schedule with
++// the draft's two XOF profiles and its experimental duplex instantiation.
 +package tls13dec
 +
 +import (
@@ -1834,10 +1896,8 @@ index 0000000..730cbb1
 +)
 +
 +// scheduleLabel is the fixed 6-octet schedule_label "tls13 " (with a
-+// trailing space), framed at Init into every derivation of both
-+// profiles. It marks the TLS 1.3 XOF key schedule and is identical for both
-+// profiles: the two are separated by their XOF (12-round TurboSHAKE256
-+// vs 24-round SHAKE256), not by this label.
++// trailing space), framed at Init into every derivation. All three
++// profiles use this label; their primitives and domains separate them.
 +const scheduleLabel = "tls13 "
 +
 +// transcriptPrefix is the unkeyed domain-separation prefix of
@@ -1884,94 +1944,101 @@ index 0000000..730cbb1
 +	return shakeXOF{c}
 +}
 +
-+// A Profile is a schedule profile of draft-sullivan-tls-xof-schedule:
-+// the dec engine's permutation (via newXOF). Both profiles frame
-+// the same fixed schedule_label at Init and differ only in the
-+// permutation. The negotiated TLS KDF Identifier enters no derivation.
++// Engine is the dec interface. A seed selects retained-secret context
++// framing; an unseeded Init or a Ratchet selects stage context framing.
++// Rejected calls panic without changing the engine. Final, FinalN,
++// Ratchet, RatchetN, and Destroy retire it; every later operation fails.
++type Engine interface {
++	Absorb(tag string, value []byte)
++	Derive(label string, context []byte, length int) []byte
++	DeriveN(outputs []output, context []byte) [][]byte
++	Final(label string, context []byte, length int) []byte
++	FinalN(outputs []output, context []byte) [][]byte
++	Clone() Engine
++	Ratchet() Engine
++	RatchetN(outputs []output) (Engine, [][]byte)
++	Destroy()
++}
++
++// Profile constructs engines and an independent transcript hash. Duplex
++// uses TurboSHAKE256 for transcripts and the overwrite duplex for secrets.
 +type Profile struct {
-+	newXOF        func() xof
-+	scheduleLabel string // empty selects TLS; "dtls13" is used by the appendix
++	newXOF             func() xof
++	newEngine          func(*Profile, string) Engine
++	scheduleLabel      string // empty selects TLS; "dtls13" is used by the appendix
++	exporterLabelLimit int    // zero selects the framing limit
 +}
 +
-+// TurboSHAKE256 is the TLS13_TURBOSHAKE256 profile: a TurboSHAKE256
-+// dec engine, including its MAC.
 +var TurboSHAKE256 = &Profile{
-+	newXOF: func() xof { return new(turboSHAKE256) },
++	newXOF:    func() xof { return new(turboSHAKE256) },
++	newEngine: newXOFEngine,
 +}
-+
-+// SHAKE256 is the TLS13_SHAKE256 profile: a SHAKE256 dec engine, including its MAC.
 +var SHAKE256 = &Profile{
-+	newXOF: func() xof { return shakeXOF{sha3.NewSHAKE256()} },
++	newXOF:    func() xof { return shakeXOF{sha3.NewSHAKE256()} },
++	newEngine: newXOFEngine,
 +}
 +
-+// decEngine is a dec accumulator: the profile's XOF over the injectively
-+// framed input sequence.
-+type decEngine struct {
-+	p *Profile
-+	x xof
-+}
-+
-+func (st *decEngine) absorbFrame(v []byte) {
-+	if st.x == nil {
-+		panic("tls13dec: retired dec engine")
++func (p *Profile) label() string {
++	if p.scheduleLabel != "" {
++		return p.scheduleLabel
 +	}
-+	if len(v) > maxFrame {
-+		panic("tls13dec: input exceeds frame limit")
-+	}
-+	st.x.Write([]byte{byte(len(v) >> 8), byte(len(v))})
-+	st.x.Write(v)
++	return scheduleLabel
 +}
 +
 +// initEngine implements Init([seed]). An explicitly supplied empty seed
 +// is framed; omitting the argument omits the seed item entirely.
-+func (p *Profile) initEngine(seed ...[]byte) *decEngine {
-+	if len(seed) > 1 {
-+		panic("tls13dec: multiple Init seeds")
++func (p *Profile) initEngine(seed ...[]byte) Engine {
++	if len(seed) > 1 || len(seed) == 1 && len(seed[0]) > maxFrame {
++		panic("tls13dec: invalid Init seed")
 +	}
-+	st := &decEngine{p: p, x: p.newXOF()}
-+	label := p.scheduleLabel
-+	if label == "" {
-+		label = scheduleLabel
-+	}
-+	st.absorbFrame([]byte(label))
++	ctag := "th__"
 +	if len(seed) == 1 {
-+		st.absorb("seed", seed[0])
++		ctag = "ctx_"
 +	}
-+	return st
++	d := p.newEngine(p, ctag)
++	if len(seed) == 1 {
++		d.Absorb("seed", seed[0])
++	}
++	return d
 +}
 +
-+// absorb adds one tagged input: seq || frame(tag) || frame(v).
-+func (st *decEngine) absorb(tag string, v []byte) {
-+	if len(tag) != 4 {
-+		panic("tls13dec: tag must be four octets")
-+	}
-+	st.absorbFrame([]byte(tag))
-+	st.absorbFrame(v)
++type xofEngine struct {
++	p    *Profile
++	x    xof
++	ctag string
 +}
 +
-+// derive clones the dec engine and appends its optional context, label, and
-+// output length, in that order. Stage leaves use th__; retained-secret
-+// derivations use ctx_. Neither kind of context changes the trunk.
-+func (st *decEngine) derive(label, ctag string, context []byte, n int) []byte {
-+	if st.x == nil {
-+		panic("tls13dec: retired dec engine")
++var _ Engine = (*xofEngine)(nil)
++
++func newXOFEngine(p *Profile, ctag string) Engine {
++	d := &xofEngine{p: p, x: p.newXOF(), ctag: ctag}
++	d.absorbFrame([]byte(p.label()))
++	return d
++}
++func (d *xofEngine) requireLive() {
++	if d.x == nil {
++		panic("tls13dec: retired or uninitialized engine")
 +	}
-+	if !registeredLabel(label) {
-+		panic("tls13dec: unregistered derivation label")
++}
++func (d *xofEngine) absorbFrame(value []byte) {
++	d.x.Write(u16(uint16(len(value))))
++	d.x.Write(value)
++}
++func validateAbsorb(tag string, value []byte) {
++	switch tag {
++	case "psk_", "shs_", "seed", "th__", "ctx_":
++	default:
++		panic("tls13dec: invalid Absorb tag")
 +	}
-+	if n < 1 || n > maxFrame {
-+		panic("tls13dec: output length exceeds frame limit")
++	if len(value) > maxFrame {
++		panic("tls13dec: input exceeds frame limit")
 +	}
-+	c := &decEngine{p: st.p, x: st.x.clone()}
-+	defer c.destroy()
-+	if len(context) != 0 {
-+		c.absorb(ctag, context)
-+	}
-+	c.absorbFrame([]byte(label))
-+	c.absorb("out_", u16(uint16(n)))
-+	out := make([]byte, n)
-+	c.x.Read(out)
-+	return out
++}
++func (d *xofEngine) Absorb(tag string, value []byte) {
++	d.requireLive()
++	validateAbsorb(tag, value)
++	d.absorbFrame([]byte(tag))
++	d.absorbFrame(value)
 +}
 +
 +// output is one descriptor in a fixed DeriveN tuple.
@@ -1987,14 +2054,8 @@ index 0000000..730cbb1
 +	}
 +	return false
 +}
-+
-+// deriveN binds the entire ordered descriptor list before squeezing once.
-+// It clones the accumulator, just like derive; the returned slices are disjoint.
-+func (st *decEngine) deriveN(outputs []output, ctag string, context []byte) [][]byte {
-+	if st.x == nil {
-+		panic("tls13dec: retired dec engine")
-+	}
-+	if len(outputs) < 2 || len(outputs) > maxFrame {
++func validateOutputs(outputs []output, minimum int) int {
++	if len(outputs) < minimum || len(outputs) > maxFrame {
 +		panic("tls13dec: invalid output count")
 +	}
 +	total := 0
@@ -2006,59 +2067,108 @@ index 0000000..730cbb1
 +		seen[o.label] = true
 +		total += o.length
 +	}
-+	c := &decEngine{p: st.p, x: st.x.clone()}
-+	defer c.destroy()
++	return total
++}
++func frame(dst, value []byte) []byte {
++	if needed := len(dst) + 2 + len(value); needed > cap(dst) {
++		old := dst
++		dst = make([]byte, len(old), max(needed, 2*cap(old)))
++		copy(dst, old)
++		// value may alias old, so clear only after both appends finish.
++		defer clear(old[:cap(old)])
++	}
++	dst = append(dst, byte(len(value)>>8), byte(len(value)))
++	return append(dst, value...)
++}
++
++// outputTail binds context and every descriptor before any output.
++func outputTail(outputs []output, ctag string, context []byte) []byte {
++	if len(context) > maxFrame {
++		panic("tls13dec: context exceeds frame limit")
++	}
++	var tail []byte
 +	if len(context) != 0 {
-+		c.absorb(ctag, context)
++		tail = frame(tail, []byte(ctag))
++		tail = frame(tail, context)
 +	}
-+	c.absorb("outs", u16(uint16(len(outputs))))
++	if len(outputs) > 1 {
++		tail = frame(tail, []byte("outs"))
++		tail = frame(tail, u16(uint16(len(outputs))))
++	}
 +	for _, o := range outputs {
-+		c.absorbFrame([]byte(o.label))
-+		c.absorb("out_", u16(uint16(o.length)))
++		tail = frame(tail, []byte(o.label))
++		tail = frame(tail, []byte("out_"))
++		tail = frame(tail, u16(uint16(o.length)))
 +	}
-+	buf := make([]byte, total)
-+	c.x.Read(buf)
-+	out := make([][]byte, len(outputs))
++	return tail
++}
++func splitOutputs(buf []byte, outputs []output) [][]byte {
++	result := make([][]byte, len(outputs))
 +	for i, o := range outputs {
-+		out[i], buf = buf[:o.length:o.length], buf[o.length:]
++		result[i], buf = buf[:o.length:o.length], buf[o.length:]
 +	}
++	return result
++}
++func (d *xofEngine) derive(outputs []output, context []byte, minimum int) [][]byte {
++	d.requireLive()
++	total := validateOutputs(outputs, minimum)
++	tail := outputTail(outputs, d.ctag, context)
++	defer clear(tail)
++	c := d.x.clone()
++	defer c.Reset()
++	c.Write(tail)
++	buf := make([]byte, total)
++	c.Read(buf)
++	return splitOutputs(buf, outputs)
++}
++func (d *xofEngine) Derive(label string, context []byte, n int) []byte {
++	return d.derive([]output{{label, n}}, context, 1)[0]
++}
++func (d *xofEngine) DeriveN(outputs []output, context []byte) [][]byte {
++	return d.derive(outputs, context, 2)
++}
++func (d *xofEngine) Final(label string, context []byte, n int) []byte {
++	out := d.Derive(label, context, n)
++	d.Destroy()
 +	return out
 +}
-+
-+// ratchet retires the old dec engine and seeds its successor with the drv
-+// residue. The temporary residue is erased after Init absorbs it.
-+func (st *decEngine) ratchet() *decEngine {
-+	residue := st.derive("drv", "", nil, SecretSize)
-+	st.destroy()
-+	next := st.p.initEngine(residue)
++func (d *xofEngine) FinalN(outputs []output, context []byte) [][]byte {
++	out := d.DeriveN(outputs, context)
++	d.Destroy()
++	return out
++}
++func (d *xofEngine) Clone() Engine {
++	d.requireLive()
++	return &xofEngine{p: d.p, x: d.x.clone(), ctag: d.ctag}
++}
++func (d *xofEngine) Ratchet() Engine { return d.ratchetResidue(d.Derive("drv", nil, SecretSize)) }
++func (d *xofEngine) RatchetN(outputs []output) (Engine, [][]byte) {
++	d.requireLive()
++	if len(outputs) < 1 || len(outputs) >= maxFrame {
++		panic("tls13dec: invalid Ratchet output count")
++	}
++	augmented := append([]output(nil), outputs...)
++	augmented = append(augmented, output{"drv", SecretSize})
++	values := d.DeriveN(augmented, nil)
++	next := d.ratchetResidue(values[len(outputs)])
++	values[len(outputs)] = nil
++	return next, values[:len(outputs):len(outputs)]
++}
++func (d *xofEngine) ratchetResidue(residue []byte) Engine {
++	next := d.p.newEngine(d.p, "th__")
++	next.Absorb("seed", residue)
 +	clear(residue)
++	d.Destroy()
 +	return next
 +}
++func (d *xofEngine) Destroy() { d.requireLive(); d.x.Reset(); d.x = nil }
++func u16(n uint16) []byte     { return []byte{byte(n >> 8), byte(n)} }
 +
-+func (st *decEngine) destroy() {
-+	if st.x != nil {
-+		st.x.Reset()
-+		st.x = nil
-+	}
-+}
-+
-+// u16 is the two-octet big-endian encoding of n.
-+func u16(n uint16) []byte {
-+	return []byte{byte(n >> 8), byte(n)}
-+}
-+
-+// expand realizes a value keyed by a retained octet-string secret as a
-+// dec engine session: Derive(Init(secret), label, context, n).
++// Retained-secret derivations and MACs each use a fresh engine's Final.
 +func (p *Profile) expand(secret []byte, label string, context []byte, n int) []byte {
-+	d := p.initEngine(secret)
-+	defer d.destroy()
-+	return d.derive(label, "ctx_", context, n)
++	return p.initEngine(secret).Final(label, context, n)
 +}
-+
-+// mac is MAC(key, message, L) = Derive(Init(key), "mac", message, L).
-+func (p *Profile) mac(key, message []byte, n int) []byte {
-+	return p.expand(key, "mac", message, n)
-+}
++func (p *Profile) mac(key, message []byte, n int) []byte { return p.expand(key, "mac", message, n) }
 +
 +// TranscriptHash returns the 64-octet unkeyed transcript hash of x:
 +// DF("tls13 hash" || x, 64), the prefix absorbed raw.
@@ -2107,7 +2217,6 @@ index 0000000..730cbb1
 +}
 diff --git a/src/crypto/tls/internal/tls13dec/derive_n_test.go b/src/crypto/tls/internal/tls13dec/derive_n_test.go
 new file mode 100644
-index 0000000..3a4a4a5
 --- /dev/null
 +++ b/src/crypto/tls/internal/tls13dec/derive_n_test.go
 @@ -0,0 +1,56 @@
@@ -2130,15 +2239,15 @@ index 0000000..3a4a4a5
 +			[]byte("fin"), []byte("out_"), []byte{0, 64},
 +			[]byte("key"), []byte("out_"), []byte{0, 28})
 +		want := tc.oneShot(seq, 92)
-+		before := d.derive("fin", "", nil, 64)
-+		got := d.deriveN([]output{{"fin", 64}, {"key", 28}}, "ctx_", []byte("context"))
++		before := d.Derive("fin", nil, 64)
++		got := d.DeriveN([]output{{"fin", 64}, {"key", 28}}, []byte("context"))
 +		if !bytes.Equal(got[0], want[:64]) || !bytes.Equal(got[1], want[64:]) {
 +			t.Fatalf("%s: DeriveN framing or partition differs", tc.name)
 +		}
-+		if !bytes.Equal(before, d.derive("fin", "", nil, 64)) {
++		if !bytes.Equal(before, d.Derive("fin", nil, 64)) {
 +			t.Fatal("DeriveN consumed its parent")
 +		}
-+		changed := d.deriveN([]output{{"fin", 63}, {"key", 29}}, "ctx_", []byte("context"))
++		changed := d.DeriveN([]output{{"fin", 63}, {"key", 29}}, []byte("context"))
 +		if bytes.Equal(got[0][:63], changed[0]) {
 +			t.Fatal("partition lengths were not bound")
 +		}
@@ -2146,7 +2255,7 @@ index 0000000..3a4a4a5
 +}
 +
 +func TestDeriveNBounds(t *testing.T) {
-+	mustPanic(t, func() { SHAKE256.initEngine().derive("bad", "", nil, 64) })
++	mustPanic(t, func() { SHAKE256.initEngine().Derive("bad", nil, 64) })
 +	for _, outputs := range [][]output{
 +		nil, {{"fin", 64}}, {{"fin", 0}, {"key", 1}},
 +		{{"fin", -1}, {"key", 1}}, {{"fin", 65536}, {"key", 1}},
@@ -2154,10 +2263,10 @@ index 0000000..3a4a4a5
 +		{{"bad", 1}, {"key", 1}}, {{"finished", 1}, {"key", 1}},
 +		make([]output, 65536),
 +	} {
-+		mustPanic(t, func() { SHAKE256.initEngine().deriveN(outputs, "", nil) })
++		mustPanic(t, func() { SHAKE256.initEngine().DeriveN(outputs, nil) })
 +	}
 +	for _, n := range []int{-1, 0, 65536} {
-+		mustPanic(t, func() { SHAKE256.initEngine().derive("key", "", nil, n) })
++		mustPanic(t, func() { SHAKE256.initEngine().Derive("key", nil, n) })
 +	}
 +	for _, n := range []int{0, 65536} {
 +		mustPanic(t, func() { SHAKE256.Exporter(ptn(64), "label", nil, n) })
@@ -2167,12 +2276,688 @@ index 0000000..3a4a4a5
 +		t.Fatal("exporter rejected the frame limit")
 +	}
 +}
+diff --git a/src/crypto/tls/internal/tls13dec/duplex.go b/src/crypto/tls/internal/tls13dec/duplex.go
+new file mode 100644
+--- /dev/null
++++ b/src/crypto/tls/internal/tls13dec/duplex.go
+@@ -0,0 +1,210 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package tls13dec
++
++import (
++	"encoding/binary"
++	"math/bits"
++)
++
++const (
++	duplexRate     = 128
++	duplexMaxInput = 8192
++)
++
++// Duplex is the draft appendix's experimental overwrite duplex engine.
++// Its transcript hash remains TurboSHAKE256 under domain byte 0x1F.
++var Duplex = &Profile{
++	newXOF:             func() xof { return new(turboSHAKE256) },
++	newEngine:          newDuplexEngine,
++	exporterLabelLimit: duplexMaxInput - (8 + 72 + 8 + 15),
++}
++
++// duplexEngine retains the state after the first output block. Counter
++// blocks run on independent copies. Secret contents never determine
++// branches, loop bounds, or memory indices; lengths and tags are public.
++type duplexEngine struct {
++	state       [25]uint64
++	pending     []byte
++	ctag        string
++	holdsSecret bool
++	ended       bool
++	permute     func(*[25]uint64)
++}
++
++var _ Engine = (*duplexEngine)(nil)
++
++func newDuplexEngine(p *Profile, ctag string) Engine {
++	return &duplexEngine{pending: frame(nil, []byte(p.label())), ctag: ctag, permute: keccakP1600x12}
++}
++func (d *duplexEngine) requireLive() {
++	if d.ended || d.permute == nil {
++		panic("tls13dec: retired or uninitialized duplex")
++	}
++}
++func (d *duplexEngine) Absorb(tag string, value []byte) {
++	d.requireLive()
++	validateAbsorb(tag, value)
++	d.pending = frame(d.pending, []byte(tag))
++	d.pending = frame(d.pending, value)
++	if tag == "seed" || tag == "shs_" || tag == "psk_" && len(value) != 0 {
++		d.holdsSecret = true
++	}
++}
++func (d *duplexEngine) Clone() Engine {
++	d.requireLive()
++	clone := *d
++	clone.pending = append([]byte(nil), d.pending...)
++	return &clone
++}
++func (d *duplexEngine) Destroy() {
++	d.requireLive()
++	d.state = [25]uint64{}
++	clear(d.pending)
++	d.pending = nil
++	d.holdsSecret = false
++	d.ended = true
++}
++
++// overwrite is one underlying call. Appending the full/padded bit to D
++// gives D + 2^(bitlen(D)-1)*(1+p), stored in the trailer lane.
++func (d *duplexEngine) overwrite(state *[25]uint64, input []byte, trailer byte) {
++	var outer [duplexRate]byte
++	copy(outer[:], input)
++	p := byte(0)
++	if len(input) == duplexRate {
++		p = 1
++	} else {
++		outer[len(input)] = 1
++	}
++	encoded := trailer + byte(1<<(bits.Len8(trailer)-1))*(1+p)
++	for i := 0; i < duplexRate/8; i++ {
++		state[i] = binary.LittleEndian.Uint64(outer[i*8:])
++	}
++	clear(outer[:])
++	state[16] ^= uint64(encoded) | uint64(0x80)<<56
++	d.permute(state)
++}
++
++func duplexBytes(state *[25]uint64) [duplexRate]byte {
++	var out [duplexRate]byte
++	for i := 0; i < duplexRate/8; i++ {
++		binary.LittleEndian.PutUint64(out[i*8:], state[i])
++	}
++	return out
++}
++
++// call absorbs a validated input with the operation's E||1 trailer,
++// then releases a prefix followed by FlightDeck counter blocks.
++func (d *duplexEngine) call(input []byte, e byte, length int) []byte {
++	for len(input) > duplexRate {
++		d.overwrite(&d.state, input[:duplexRate], 1)
++		input = input[duplexRate:]
++	}
++	d.overwrite(&d.state, input, e+byte(1<<bits.Len8(e)))
++	out := make([]byte, length)
++	first := duplexBytes(&d.state)
++	offset := copy(out, first[:])
++	clear(first[:])
++	for n := uint64(1); offset < length; n++ {
++		clone := d.state
++		var counter [duplexRate]byte
++		binary.LittleEndian.PutUint64(counter[:], n)
++		d.overwrite(&clone, counter[:], 2)
++		block := duplexBytes(&clone)
++		offset += copy(out[offset:], block[:])
++		clone = [25]uint64{}
++		clear(block[:])
++	}
++	return out
++}
++
++func (d *duplexEngine) inputFor(outputs []output, context []byte, minimum int) ([]byte, int) {
++	d.requireLive()
++	total := validateOutputs(outputs, minimum)
++	tail := outputTail(outputs, d.ctag, context)
++	defer clear(tail)
++	if len(d.pending) > duplexMaxInput-len(tail) {
++		panic("tls13dec: duplex input exceeds 8192 octets")
++	}
++	input := make([]byte, 0, len(d.pending)+len(tail))
++	input = append(input, d.pending...)
++	input = append(input, tail...)
++	return input, total
++}
++func (d *duplexEngine) derive(outputs []output, context []byte, minimum int, final bool) [][]byte {
++	input, total := d.inputFor(outputs, context, minimum)
++	e := byte(3)
++	if final {
++		e = 5
++	}
++	stream := d.call(input, e, total)
++	clear(input)
++	clear(d.pending)
++	d.pending = nil
++	if final {
++		d.Destroy()
++	}
++	return splitOutputs(stream, outputs)
++}
++func (d *duplexEngine) Derive(label string, context []byte, n int) []byte {
++	return d.derive([]output{{label, n}}, context, 1, false)[0]
++}
++func (d *duplexEngine) Final(label string, context []byte, n int) []byte {
++	return d.derive([]output{{label, n}}, context, 1, true)[0]
++}
++func (d *duplexEngine) DeriveN(outputs []output, context []byte) [][]byte {
++	return d.derive(outputs, context, 2, false)
++}
++func (d *duplexEngine) FinalN(outputs []output, context []byte) [][]byte {
++	return d.derive(outputs, context, 2, true)
++}
++func (d *duplexEngine) Ratchet() Engine { next, _ := d.ratchet(nil); return next }
++func (d *duplexEngine) RatchetN(outputs []output) (Engine, [][]byte) {
++	d.requireLive()
++	if len(outputs) == 0 {
++		panic("tls13dec: carrying Ratchet requires outputs")
++	}
++	return d.ratchet(outputs)
++}
++
++// Secret ratchets finish with two calls whose outer parts are not fully
++// released. Short output uses the release as the first; longer output
++// adds an absorb-only call before the final closing call.
++func (d *duplexEngine) ratchet(outputs []output) (Engine, [][]byte) {
++	d.requireLive()
++	var input []byte
++	total := 0
++	if len(outputs) != 0 {
++		if !d.holdsSecret {
++			panic("tls13dec: Ratchet output requires a secret")
++		}
++		input, total = d.inputFor(outputs, nil, 1)
++	} else if d.holdsSecret {
++		if len(d.pending) > duplexMaxInput {
++			panic("tls13dec: duplex input exceeds 8192 octets")
++		}
++		input = append([]byte(nil), d.pending...)
++	}
++	var stream []byte
++	if d.holdsSecret {
++		if total != 0 {
++			stream = d.call(input, 9, total)
++			if total > 64 {
++				d.call(nil, 6, 0)
++			}
++		} else {
++			d.call(input, 6, 0)
++		}
++		d.call(nil, 6, 0)
++		clear(d.pending)
++		d.pending = nil
++	}
++	clear(input)
++	next := d.Clone().(*duplexEngine)
++	next.ctag = "th__"
++	d.Destroy()
++	return next, splitOutputs(stream, outputs)
++}
+diff --git a/src/crypto/tls/internal/tls13dec/duplex_test.go b/src/crypto/tls/internal/tls13dec/duplex_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/crypto/tls/internal/tls13dec/duplex_test.go
+@@ -0,0 +1,329 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package tls13dec
++
++import (
++	"bytes"
++	"encoding/binary"
++	"fmt"
++	"testing"
++)
++
++func countedDuplex() (*Profile, *int) {
++	count := new(int)
++	p := *Duplex
++	p.newEngine = func(p *Profile, ctag string) Engine {
++		d := newDuplexEngine(p, ctag).(*duplexEngine)
++		d.permute = func(state *[25]uint64) { *count++; keccakP1600x12(state) }
++		return d
++	}
++	return &p, count
++}
++
++func TestDuplexAbsorbClearsOldBuffer(t *testing.T) {
++	for _, spare := range []int{0, 8} {
++		t.Run(fmt.Sprint(spare), func(t *testing.T) {
++			d := Duplex.initEngine().(*duplexEngine)
++			d.Absorb("shs_", ptn(32))
++			// Force growth while framing either the tag or the value.
++			old := make([]byte, len(d.pending), len(d.pending)+spare)
++			copy(old, d.pending)
++			clear(d.pending)
++			d.pending = old
++			want := append(bytes.Clone(old), framedSequence([]byte("shs_"), ptn(64))...)
++			d.Absorb("shs_", ptn(64))
++			if !bytes.Equal(d.pending, want) {
++				t.Fatal("growth changed the absorbed bytes")
++			}
++			if !bytes.Equal(old[:cap(old)], make([]byte, cap(old))) {
++				t.Error("old secret buffer was not cleared")
++			}
++			d.Destroy()
++		})
++	}
++}
++
++func TestFrameClearsOldBuffer(t *testing.T) {
++	old := ptn(32)
++	want := append(bytes.Clone(old), frameBytes(old)...)
++	got := frame(old, old)
++	if !bytes.Equal(got, want) {
++		t.Fatal("growth changed an aliased input")
++	}
++	if !bytes.Equal(old, make([]byte, len(old))) {
++		t.Fatal("framing left the old secret buffer uncleared")
++	}
++}
++
++func TestDuplexPermutationCount(t *testing.T) {
++	for _, tc := range []struct {
++		name               string
++		psk, early, hybrid bool
++		want               int
++	}{
++		{"PSK and 0-RTT", true, true, false, 23},
++		{"PSK without 0-RTT", true, false, false, 20},
++		{"No PSK", false, false, false, 15},
++		{"Hybrid with a PSK and 0-RTT", true, true, true, 23},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			p, count := countedDuplex()
++			var psk []byte
++			if tc.psk {
++				psk = ptn(64)
++			}
++			th := ptn(64)
++			e := NewEarlyStage(p, psk)
++			if tc.psk {
++				p.Finished(e.BinderKey(false), th)
++			}
++			if tc.early {
++				p.TrafficKeys(e.ClientEarlyTrafficSecret(th), 16, 12)
++			}
++			components := [][]byte{ptn(32)}
++			if tc.hybrid {
++				components = append(components, ptn(32))
++			}
++			h := e.HandshakeComponents(components, th)
++			cfk, _, _ := p.HandshakeKeys(h.ClientHandshakeTrafficSecret(), 16, 12)
++			sfk, _, _ := p.HandshakeKeys(h.ServerHandshakeTrafficSecret(), 16, 12)
++			p.mac(sfk, th, MACSize)
++			p.mac(cfk, th, MACSize)
++			a := h.Application(th)
++			client, server := a.ClientApplicationTrafficSecret(), a.ServerApplicationTrafficSecret()
++			a.ResumptionMasterSecret(th)
++			p.ApplicationKeys(client, 16, 12)
++			p.ApplicationKeys(server, 16, 12)
++			if *count != tc.want {
++				t.Fatalf("%d permutations, want %d", *count, tc.want)
++			}
++			t.Logf("%d permutations", *count)
++		})
++	}
++}
++
++func TestDuplexRatchetReleaseBoundary(t *testing.T) {
++	for _, tc := range []struct{ length, calls int }{{1, 2}, {64, 2}, {65, 3}, {128, 3}, {129, 4}, {65535, 514}} {
++		t.Run(fmt.Sprint(tc.length), func(t *testing.T) {
++			p, count := countedDuplex()
++			d := p.initEngine(ptn(64)).(*duplexEngine)
++			next, out := d.RatchetN([]output{{"rbk", tc.length}})
++			if len(out) != 1 || len(out[0]) != tc.length || *count != tc.calls {
++				t.Fatalf("output %d, calls %d; want %d,%d", len(out[0]), *count, tc.length, tc.calls)
++			}
++			if !next.(*duplexEngine).holdsSecret {
++				t.Fatal("ratchet lost secret status")
++			}
++			assertRetiredEngine(t, d)
++		})
++	}
++	p, count := countedDuplex()
++	d := p.initEngine().(*duplexEngine)
++	d.Absorb("psk_", nil)
++	pending := bytes.Clone(d.pending)
++	mustPanic(t, func() { d.RatchetN([]output{{"rbk", 64}}) })
++	next := d.Ratchet().(*duplexEngine)
++	if *count != 0 || !bytes.Equal(next.pending, pending) || next.holdsSecret {
++		t.Fatal("public ratchet changed pending input or called permutation")
++	}
++	next.Absorb("shs_", nil)
++	next.Ratchet()
++	if *count != 2 {
++		t.Fatal("empty shs_ must count as a secret input")
++	}
++}
++
++func TestDuplexCounterBlocks(t *testing.T) {
++	p, count := countedDuplex()
++	d := p.initEngine(ptn(64)).(*duplexEngine)
++	out := d.Derive("exp", nil, 65535)
++	if *count != 512 {
++		t.Fatalf("got %d permutations, want512", *count)
++	}
++	state := d.state
++	for _, n := range []int{1, 2, 255, 256, 511} {
++		// Independently encode the full 128-byte little-endian counter.
++		clone := state
++		for i := 0; i < 16; i++ {
++			clone[i] = 0
++		}
++		clone[0] = uint64(n)
++		clone[16] ^= 6 | uint64(0x80)<<56
++		keccakP1600x12(&clone)
++		var want [128]byte
++		for i := 0; i < 16; i++ {
++			binary.LittleEndian.PutUint64(want[i*8:], clone[i])
++		}
++		length := min(128, len(out)-128*n)
++		if !bytes.Equal(out[128*n:128*n+length], want[:length]) {
++			t.Fatalf("counter %d differs", n)
++		}
++	}
++	if d.state != state {
++		t.Fatal("counter output changed continuing state")
++	}
++	clone := d.Clone()
++	if !bytes.Equal(d.Derive("key", nil, 28), clone.Derive("key", nil, 28)) {
++		t.Fatal("clone after counter output differs")
++	}
++}
++
++func TestDuplexInputLimit(t *testing.T) {
++	for _, n := range []int{8192, 8193} {
++		d := Duplex.initEngine().(*duplexEngine)
++		d.Absorb("psk_", ptn(n-8-8-15))
++		before := d.Clone()
++		if n == 8192 {
++			d.Derive("key", nil, 1)
++			continue
++		}
++		mustPanic(t, func() { d.Derive("key", nil, 1) })
++		mustPanic(t, func() { d.Final("key", nil, 1) })
++		b := before.(*duplexEngine)
++		if d.state != b.state || !bytes.Equal(d.pending, b.pending) || d.ended {
++			t.Fatal("rejected call changed engine")
++		}
++	}
++	if Duplex.ExporterLabelLimit() != 8089 || TurboSHAKE256.ExporterLabelLimit() != 65535 || SHAKE256.ExporterLabelLimit() != 65535 {
++		t.Fatal("wrong exporter label limit")
++	}
++	if len(Duplex.Exporter(ptn(64), string(ptn(8089)), nil, 65535)) != 65535 {
++		t.Fatal("maximum exporter failed")
++	}
++	mustPanic(t, func() { Duplex.Exporter(ptn(64), string(ptn(8090)), nil, 1) })
++}
++
++func assertRetiredEngine(t *testing.T, d Engine) {
++	t.Helper()
++	for _, f := range []func(){
++		func() { d.Absorb("psk_", nil) }, func() { d.Derive("key", nil, 1) },
++		func() { d.DeriveN([]output{{"fin", 1}, {"key", 1}}, nil) },
++		func() { d.Final("key", nil, 1) }, func() { d.FinalN([]output{{"fin", 1}, {"key", 1}}, nil) },
++		func() { d.Clone() }, func() { d.Ratchet() }, func() { d.RatchetN([]output{{"rbk", 1}}) }, func() { d.Destroy() },
++	} {
++		mustPanic(t, f)
++	}
++}
++
++func TestEngineLifecycleAndRejectedCalls(t *testing.T) {
++	for _, p := range []*Profile{TurboSHAKE256, SHAKE256, Duplex} {
++		t.Run(profileNames[p], func(t *testing.T) {
++			for _, end := range []func(Engine){
++				func(d Engine) { d.Final("key", nil, 1) }, func(d Engine) { d.FinalN([]output{{"fin", 1}, {"key", 1}}, nil) },
++				func(d Engine) { d.Ratchet() }, func(d Engine) { d.RatchetN([]output{{"rbk", 1}}) }, func(d Engine) { d.Destroy() },
++			} {
++				d := p.initEngine(ptn(64))
++				clone := d.Clone()
++				end(d)
++				assertRetiredEngine(t, d)
++				clone.Derive("key", nil, 1)
++			}
++			for _, bad := range []func(Engine){
++				func(d Engine) { d.Absorb("bad_", nil) }, func(d Engine) { d.Absorb("seed", ptn(65536)) },
++				func(d Engine) { d.Derive("bad", nil, 1) }, func(d Engine) { d.Derive("key", nil, 0) },
++				func(d Engine) { d.Final("key", nil, 65536) }, func(d Engine) { d.Derive("key", ptn(65536), 1) },
++				func(d Engine) { d.DeriveN([]output{{"key", 1}}, nil) },
++				func(d Engine) { d.FinalN([]output{{"key", 1}, {"key", 1}}, nil) },
++				func(d Engine) { d.DeriveN([]output{{"key", 65535}, {"fin", 1}}, nil) },
++				func(d Engine) { d.RatchetN(nil) },
++			} {
++				d := p.initEngine(ptn(64))
++				before := d.Clone()
++				mustPanic(t, func() { bad(d) })
++				if !bytes.Equal(d.Derive("key", nil, 32), before.Derive("key", nil, 32)) {
++					t.Fatal("rejection changed engine")
++				}
++			}
++		})
++	}
++}
++
++func TestScheduleAccessorOrder(t *testing.T) {
++	for _, p := range []*Profile{TurboSHAKE256, SHAKE256, Duplex} {
++		t.Run(profileNames[p], func(t *testing.T) {
++			psk, th := ptn(64), ptn(64)
++			run := func(reverse, skip bool) [][]byte {
++				e := NewEarlyStage(p, psk)
++				binder := e.BinderKey(false)
++				if reverse {
++					copy(e.BinderKey(false), ptn(64))
++					if !bytes.Equal(binder, e.BinderKey(false)) {
++						t.Fatal("binder aliases cache")
++					}
++				}
++				if reverse {
++					e.EarlyExporterMasterSecret(th)
++				}
++				early := e.ClientEarlyTrafficSecret(th)
++				if reverse {
++					clear(e.ClientEarlyTrafficSecret(th))
++					if !bytes.Equal(early, e.ClientEarlyTrafficSecret(th)) {
++						t.Fatal("early aliases cache")
++					}
++				}
++				h := e.Handshake(ptn(32), th)
++				if reverse {
++					h.ServerHandshakeTrafficSecret()
++					clear(h.ClientHandshakeTrafficSecret())
++				}
++				var hs []byte
++				if !skip {
++					hs = h.ClientHandshakeTrafficSecret()
++				}
++				a := h.Application(th)
++				if reverse {
++					a.ExporterMasterSecret()
++					a.ServerApplicationTrafficSecret()
++					clear(a.ClientApplicationTrafficSecret())
++				}
++				var app []byte
++				if !skip {
++					app = a.ClientApplicationTrafficSecret()
++				}
++				return [][]byte{binder, early, hs, app, a.ResumptionMasterSecret(th)}
++			}
++			want, got := run(false, false), run(true, false)
++			for i := range want {
++				if !bytes.Equal(got[i], want[i]) {
++					t.Fatalf("accessor order changed output%d", i)
++				}
++			}
++			if !bytes.Equal(run(false, true)[4], want[4]) {
++				t.Fatal("skipped accessors changed rss")
++			}
++		})
++	}
++}
++
++func TestDuplexTranscriptAndRetainedSecrets(t *testing.T) {
++	input := ptn(300)
++	if !bytes.Equal(Duplex.TranscriptHash(input), TurboSHAKE256.TranscriptHash(input)) {
++		t.Fatal("duplex changed TranscriptHash")
++	}
++	for _, p := range []*Profile{Duplex, TurboSHAKE256} {
++		h := p.NewTranscriptHash()
++		h.Write(input)
++		if !bytes.Equal(h.Sum(nil), p.TranscriptHash(input)) {
++			t.Fatal("incremental TranscriptHash differs")
++		}
++	}
++	key := ptn(64)
++	want := Duplex.initEngine(key).Final("mac", input, 64)
++	if !bytes.Equal(Duplex.mac(key, input, 64), want) {
++		t.Fatal("MAC did not use fresh Final")
++	}
++	if bytes.Equal(want, Duplex.initEngine(key).Derive("mac", input, 64)) {
++		t.Fatal("Final and Derive domains coincide")
++	}
++	if bytes.Equal(want, TurboSHAKE256.mac(key, input, 64)) {
++		t.Fatal("MAC still uses XOF")
++	}
++	id := append(framedSequence([]byte("identity")), 0, 0, 3, 4, 1, 0)
++	old := Duplex.ImportPSK(key, id)
++	id[len(id)-2] = 0xff
++	if bytes.Equal(old, Duplex.ImportPSK(key, id)) {
++		t.Fatal("import target identifier not bound")
++	}
++}
+diff --git a/src/crypto/tls/internal/tls13dec/engine_test.go b/src/crypto/tls/internal/tls13dec/engine_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/crypto/tls/internal/tls13dec/engine_test.go
+@@ -0,0 +1,44 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package tls13dec
++
++import (
++	"bytes"
++	"reflect"
++	"testing"
++)
++
++func TestEngineOperations(t *testing.T) {
++	for _, p := range []*Profile{TurboSHAKE256, SHAKE256, Duplex} {
++		typeOf := reflect.TypeOf(p.initEngine())
++		for _, method := range []string{"Absorb", "Derive", "DeriveN", "Final", "FinalN", "Clone", "Ratchet", "RatchetN", "Destroy"} {
++			if _, ok := typeOf.MethodByName(method); !ok {
++				t.Errorf("%s lacks %s", typeOf, method)
++			}
++		}
++	}
++}
++
++func TestScheduleCachesEarlyAndBinder(t *testing.T) {
++	for _, imported := range []bool{false, true} {
++		for _, profile := range []*Profile{TurboSHAKE256, SHAKE256, Duplex} {
++			rec := &recorder{}
++			p := shadowProfile(profile, rec)
++			e := NewEarlyStage(p, ptn(64))
++			binder := e.BinderKey(imported)
++			if got := e.BinderKey(imported); !bytes.Equal(got, binder) {
++				t.Fatalf("%s imported=%t: repeated binder changed", profileNames[profile], imported)
++			}
++			early := e.ClientEarlyTrafficSecret(ptn(64))
++			exporter := e.EarlyExporterMasterSecret(ptn(64))
++			if !bytes.Equal(early, e.ClientEarlyTrafficSecret(ptn(64))) || !bytes.Equal(exporter, e.EarlyExporterMasterSecret(ptn(64))) || !bytes.Equal(binder, e.BinderKey(imported)) {
++				t.Fatalf("%s imported=%t: repeated early or binder access changed", profileNames[profile], imported)
++			}
++			if profile != Duplex && len(rec.calls) != 2 {
++				t.Fatalf("binder and early tuple made %d calls, want 2", len(rec.calls))
++			}
++		}
++	}
++}
+diff --git a/src/crypto/tls/internal/tls13dec/erasure_test.go b/src/crypto/tls/internal/tls13dec/erasure_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/crypto/tls/internal/tls13dec/erasure_test.go
+@@ -0,0 +1,74 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package tls13dec
++
++import (
++	"bytes"
++	"testing"
++)
++
++func destroyStage(t *testing.T, stage any) {
++	t.Helper()
++	d, ok := stage.(interface{ Destroy() })
++	if !ok {
++		t.Fatal("stage cannot be destroyed when abandoned")
++	}
++	d.Destroy()
++	mustPanic(t, d.Destroy)
++}
++
++func TestAbandonedStages(t *testing.T) {
++	for _, p := range []*Profile{SHAKE256, TurboSHAKE256, Duplex} {
++		t.Run(profileNames[p], func(t *testing.T) {
++			for _, phase := range []string{"psk", "binder", "early traffic", "handshake", "application"} {
++				t.Run(phase, func(t *testing.T) {
++					e := NewEarlyStage(p, ptn(64))
++					engines := []Engine{e.e, e.e0}
++					var secrets [][]byte
++					if phase != "psk" {
++						e.BinderKey(false)
++						engines = append(engines, e.h)
++						secrets = append(secrets, e.binder)
++					}
++					if phase == "early traffic" {
++						e.ClientEarlyTrafficSecret(ptn(64))
++						secrets = append(secrets, e.early...)
++					}
++					if phase == "handshake" || phase == "application" {
++						h := e.Handshake(ptn(32), ptn(64))
++						secrets = append(secrets, h.leaves...)
++						if phase == "application" {
++							a := h.Application(ptn(64))
++							engines = append(engines, a.t)
++							secrets = append(secrets, a.leaves...)
++							destroyStage(t, a)
++							mustPanic(t, func() { a.ClientApplicationTrafficSecret() })
++							mustPanic(t, func() { a.ServerApplicationTrafficSecret() })
++							mustPanic(t, func() { a.ExporterMasterSecret() })
++							mustPanic(t, func() { a.ResumptionMasterSecret(nil) })
++						} else {
++							destroyStage(t, h)
++						}
++						mustPanic(t, func() { h.ClientHandshakeTrafficSecret() })
++						mustPanic(t, func() { h.Application(nil) })
++					} else {
++						destroyStage(t, e)
++					}
++					mustPanic(t, func() { e.BinderKey(false) })
++					mustPanic(t, func() { e.ClientEarlyTrafficSecret(nil) })
++					mustPanic(t, func() { e.Handshake(nil, nil) })
++					for _, engine := range engines {
++						assertRetiredEngine(t, engine)
++					}
++					for _, secret := range secrets {
++						if !bytes.Equal(secret, make([]byte, len(secret))) {
++							t.Error("abandoned stage retained a cached secret")
++						}
++					}
++				})
++			}
++		})
++	}
++}
 diff --git a/src/crypto/tls/internal/tls13dec/injectivity_test.go b/src/crypto/tls/internal/tls13dec/injectivity_test.go
 new file mode 100644
-index 0000000..6694a2b
 --- /dev/null
 +++ b/src/crypto/tls/internal/tls13dec/injectivity_test.go
-@@ -0,0 +1,256 @@
+@@ -0,0 +1,259 @@
 +// Copyright 2026 The Go Authors. All rights reserved.
 +// Use of this source code is governed by a BSD-style
 +// license that can be found in the LICENSE file.
@@ -2238,13 +3023,17 @@ index 0000000..6694a2b
 +
 +func shadowProfile(p *Profile, rec *recorder) *Profile {
 +	return &Profile{
-+		newXOF: func() xof { return &recordingXOF{inner: p.newXOF(), rec: rec} },
++		newEngine:          p.newEngine,
++		scheduleLabel:      p.scheduleLabel,
++		exporterLabelLimit: p.exporterLabelLimit,
++		newXOF:             func() xof { return &recordingXOF{inner: p.newXOF(), rec: rec} },
 +	}
 +}
 +
 +var profileNames = map[*Profile]string{
 +	SHAKE256:      "TLS13_SHAKE256",
 +	TurboSHAKE256: "TLS13_TURBOSHAKE256",
++	Duplex:        "DUPLEX",
 +}
 +
 +type named struct {
@@ -2279,8 +3068,7 @@ index 0000000..6694a2b
 +// These entries intentionally reach the same derivation through
 +// different entry points. No other repeated sequence is permitted.
 +var byDesignGroups = [][]string{
-+	{"ClientEarlyTrafficSecret/cet+ees", "EarlyExporterMasterSecret/cet+ees"},
-+	{"ResumptionBinderKey/rbk", "PSKOnlyHandshake/rbk"},
++	{"ClientEarlyTrafficSecret/rbk", "PSKOnlyHandshake/rbk"},
 +}
 +
 +var collapsed = bytes.Repeat([]byte{0xA5}, SecretSize)
@@ -2293,17 +3081,17 @@ index 0000000..6694a2b
 +	k := collapsed
 +	var e *EarlyStage
 +	pl.step("NewEarlyStage", nil, func() { e = NewEarlyStage(sp, k) })
-+	pl.step("ClientEarlyTrafficSecret", []string{"cet+ees"}, func() { e.ClientEarlyTrafficSecret(k) })
-+	pl.step("EarlyExporterMasterSecret", []string{"cet+ees"}, func() { e.EarlyExporterMasterSecret(k) })
-+	pl.step("ResumptionBinderKey", []string{"rbk"}, func() { e.BinderKey(false) })
-+	pl.step("ImportedBinderKey", []string{"ibk"}, func() { e.BinderKey(true) })
++	pl.step("ClientEarlyTrafficSecret", []string{"rbk", "cet+ees"}, func() { e.ClientEarlyTrafficSecret(k) })
++	pl.step("EarlyExporterMasterSecret", nil, func() { e.EarlyExporterMasterSecret(k) })
++	pl.step("ResumptionBinderKey", nil, func() { e.BinderKey(false) })
++	pl.step("ImportedBinderKey", []string{"ibk"}, func() { NewEarlyStage(sp, k).BinderKey(true) })
 +	var h *HandshakeStage
-+	pl.step("Handshake", nil, func() { h = e.Handshake(k, k) })
-+	pl.step("ClientHandshakeTrafficSecret", []string{"cht"}, func() { h.ClientHandshakeTrafficSecret() })
++	pl.step("Handshake", []string{"cht"}, func() { h = e.Handshake(k, k) })
++	pl.step("ClientHandshakeTrafficSecret", nil, func() { h.ClientHandshakeTrafficSecret() })
 +	pl.step("ServerHandshakeTrafficSecret", nil, func() { h.ServerHandshakeTrafficSecret() })
 +	var a *AppStage
-+	pl.step("Application", []string{"drv"}, func() { a = h.Application(k) })
-+	pl.step("ClientApplicationTrafficSecret", []string{"cat"}, func() { a.ClientApplicationTrafficSecret() })
++	pl.step("Application", []string{"drv", "cat"}, func() { a = h.Application(k) })
++	pl.step("ClientApplicationTrafficSecret", nil, func() { a.ClientApplicationTrafficSecret() })
 +	pl.step("ServerApplicationTrafficSecret", nil, func() { a.ServerApplicationTrafficSecret() })
 +	pl.step("ExporterMasterSecret", nil, func() { a.ExporterMasterSecret() })
 +	pl.step("ResumptionMasterSecret", []string{"rss"}, func() { a.ResumptionMasterSecret(k) })
@@ -2415,7 +3203,7 @@ index 0000000..6694a2b
 +func TestFramingIgnoresProfileIdentity(t *testing.T) {
 +	for _, tc := range profiles() {
 +		t.Run(tc.name, func(t *testing.T) {
-+			twin := &Profile{newXOF: tc.profile.newXOF}
++			twin := &Profile{newXOF: tc.profile.newXOF, newEngine: tc.profile.newEngine}
 +			real, twinned := walk(t, tc.profile, tc.oneShot), walk(t, twin, tc.oneShot)
 +			if len(real.inputs) != len(twinned.inputs) {
 +				t.Fatal("profile identity changed the number of derivations")
@@ -2572,10 +3360,9 @@ index 0000000..207ead4
 +}
 diff --git a/src/crypto/tls/internal/tls13dec/schedule.go b/src/crypto/tls/internal/tls13dec/schedule.go
 new file mode 100644
-index 0000000..b9f96d7
 --- /dev/null
 +++ b/src/crypto/tls/internal/tls13dec/schedule.go
-@@ -0,0 +1,235 @@
+@@ -0,0 +1,276 @@
 +// Copyright 2026 The Go Authors. All rights reserved.
 +// Use of this source code is governed by a BSD-style
 +// license that can be found in the LICENSE file.
@@ -2584,36 +3371,57 @@ index 0000000..b9f96d7
 +
 +import "bytes"
 +
-+// EarlyStage is the early trunk, keyed by the PSK. With no PSK, the
-+// psk_ item is still present, with an empty value.
++// EarlyStage keeps the pre-ratchet 0-RTT branch and the successor engine.
++// The binder and early tuple are evaluated once and returned as copies.
 +type EarlyStage struct {
-+	e       *decEngine
-+	psk     bool
-+	residue []byte
++	e, e0, h    Engine
++	psk, ended  bool
++	binderLabel string
++	binder      []byte
++	early       [][]byte
++	earlyTH     []byte
 +}
 +
 +func NewEarlyStage(p *Profile, psk []byte) *EarlyStage {
 +	st := p.initEngine()
-+	st.absorb("psk_", psk)
-+	return &EarlyStage{e: st, psk: len(psk) != 0}
++	st.Absorb("psk_", psk)
++	e := &EarlyStage{e: st, psk: len(psk) != 0}
++	if e.psk {
++		e.e0 = st.Clone()
++	}
++	return e
 +}
-+
-+// ClientEarlyTrafficSecret derives cet with TH_CH at the leaf.
++func (e *EarlyStage) requireLive() {
++	if e.ended {
++		panic("tls13dec: retired early stage")
++	}
++}
 +func (e *EarlyStage) ClientEarlyTrafficSecret(th []byte) []byte {
-+	return e.earlyTraffic(th)[0]
++	return bytes.Clone(e.earlyTraffic(th)[0])
 +}
-+
-+// EarlyExporterMasterSecret derives early_exporter_secret.
 +func (e *EarlyStage) EarlyExporterMasterSecret(th []byte) []byte {
-+	return e.earlyTraffic(th)[1]
++	return bytes.Clone(e.earlyTraffic(th)[1])
 +}
-+
 +func (e *EarlyStage) earlyTraffic(th []byte) [][]byte {
-+	return e.e.deriveN([]output{{"cet", SecretSize}, {"ees", SecretSize}}, "th__", th)
++	e.requireLive()
++	if e.early == nil {
++		if e.e0 == nil {
++			panic("tls13dec: early traffic requires a PSK")
++		}
++		if e.h == nil {
++			clear(e.BinderKey(false))
++		}
++		e.early = e.e0.FinalN([]output{{"cet", SecretSize}, {"ees", SecretSize}}, th)
++		e.e0 = nil
++		e.earlyTH = bytes.Clone(th)
++	} else if !bytes.Equal(th, e.earlyTH) {
++		panic("tls13dec: early checkpoint changed")
++	}
++	return e.early
 +}
 +
-+// BinderKey derives the binder and the residue that seeds the handshake.
-+// Both outputs depend on the selected PSK kind.
++// BinderKey fixes the PSK kind on first use. Imported-PSK callers select
++// it before requesting early traffic; otherwise the default is resumption.
 +func (e *EarlyStage) BinderKey(imported bool) []byte {
 +	label := "rbk"
 +	if imported {
@@ -2621,22 +3429,43 @@ index 0000000..b9f96d7
 +	}
 +	return e.binderKey(label)
 +}
-+
 +func (e *EarlyStage) binderKey(label string) []byte {
-+	values := e.e.deriveN([]output{{label, SecretSize}, {"drv", SecretSize}}, "", nil)
-+	clear(e.residue)
-+	e.residue = values[1]
-+	return values[0]
++	e.requireLive()
++	if e.binder == nil {
++		var values [][]byte
++		e.h, values = e.e.RatchetN([]output{{label, SecretSize}})
++		e.binder, e.binderLabel = values[0], label
++	} else if label != e.binderLabel {
++		panic("tls13dec: binder kind changed")
++	}
++	return bytes.Clone(e.binder)
 +}
 +
-+func (e *EarlyStage) destroy() {
-+	e.e.destroy()
-+	clear(e.residue)
-+	e.residue = nil
++// Destroy clears an abandoned early stage, including its 0-RTT branch.
++func (e *EarlyStage) Destroy() {
++	e.requireLive()
++	if e.h != nil {
++		e.h.Destroy()
++		e.h = nil
++	} else {
++		e.e.Destroy()
++	}
++	e.clear()
 +}
-+
-+// Handshake seeds the handshake stage and absorbs one shared secret.
-+// An absent shared secret (PSK-only) omits the shs_ item.
++func (e *EarlyStage) clear() {
++	if e.e0 != nil {
++		e.e0.Destroy()
++		e.e0 = nil
++	}
++	clear(e.binder)
++	e.binder = nil
++	for _, leaf := range e.early {
++		clear(leaf)
++	}
++	e.early = nil
++	e.earlyTH = nil
++	e.ended = true
++}
 +func (e *EarlyStage) Handshake(dhe, th []byte) *HandshakeStage {
 +	var components [][]byte
 +	if len(dhe) != 0 {
@@ -2644,102 +3473,93 @@ index 0000000..b9f96d7
 +	}
 +	return e.HandshakeComponents(components, th)
 +}
-+
-+// HandshakeComponents absorbs each component separately in the order
-+// defined by the negotiated group. Components must not be concatenated.
 +func (e *EarlyStage) HandshakeComponents(components [][]byte, th []byte) *HandshakeStage {
-+	var st *decEngine
-+	if e.psk {
-+		if e.residue == nil {
++	e.requireLive()
++	if e.h == nil {
++		if e.psk {
 +			clear(e.BinderKey(false))
++		} else {
++			e.h = e.e.Ratchet()
 +		}
-+		st = e.e.p.initEngine(e.residue)
-+		e.destroy()
-+	} else {
-+		st = e.e.ratchet()
 +	}
++	st := e.h
 +	for _, component := range components {
-+		st.absorb("shs_", component)
++		st.Absorb("shs_", component)
 +	}
-+	return &HandshakeStage{h: st, th: bytes.Clone(th)}
++	leaves := st.DeriveN([]output{{"cht", SecretSize}, {"sht", SecretSize}}, th)
++	e.h = nil
++	e.clear()
++	return &HandshakeStage{h: st, leaves: leaves}
 +}
 +
-+// HandshakeStage holds the transcript-free handshake trunk. th is a
-+// checkpoint for its traffic-secret leaves, not part of the trunk.
++// Each fixed tuple is evaluated when its stage starts, before any later
++// ratchet or derivation, independently of accessor order and demand.
 +type HandshakeStage struct {
-+	h      *decEngine
-+	th     []byte
++	h      Engine
 +	leaves [][]byte
 +}
 +
-+func (h *HandshakeStage) ClientHandshakeTrafficSecret() []byte {
-+	return bytes.Clone(h.traffic()[0])
-+}
-+
-+func (h *HandshakeStage) ServerHandshakeTrafficSecret() []byte {
-+	return bytes.Clone(h.traffic()[1])
-+}
-+
 +func (h *HandshakeStage) traffic() [][]byte {
-+	if h.h.x == nil {
++	if h.h == nil {
 +		panic("tls13dec: retired handshake")
-+	}
-+	if h.leaves == nil {
-+		h.leaves = h.h.deriveN([]output{{"cht", SecretSize}, {"sht", SecretSize}}, "th__", h.th)
 +	}
 +	return h.leaves
 +}
++func (h *HandshakeStage) ClientHandshakeTrafficSecret() []byte { return bytes.Clone(h.traffic()[0]) }
++func (h *HandshakeStage) ServerHandshakeTrafficSecret() []byte { return bytes.Clone(h.traffic()[1]) }
 +
-+// Application ratchets H without absorbing its leaf checkpoint.
-+func (h *HandshakeStage) Application(th []byte) *AppStage {
-+	st := h.h.ratchet()
-+	h.th = nil
++// Destroy clears an abandoned handshake stage and its cached traffic secrets.
++func (h *HandshakeStage) Destroy() {
++	h.traffic()
++	h.h.Destroy()
++	h.h = nil
 +	for _, leaf := range h.leaves {
 +		clear(leaf)
 +	}
 +	h.leaves = nil
-+	return &AppStage{t: st, th: bytes.Clone(th)}
++}
++func (h *HandshakeStage) Application(th []byte) *AppStage {
++	h.traffic()
++	st := h.h.Ratchet()
++	h.h = nil
++	for _, leaf := range h.leaves {
++		clear(leaf)
++	}
++	h.leaves = nil
++	leaves := st.DeriveN([]output{{"cat", SecretSize}, {"sat", SecretSize}, {"exs", SecretSize}}, th)
++	return &AppStage{t: st, leaves: leaves}
 +}
 +
-+// AppStage holds the transcript-free application trunk. TH_SF applies
-+// only to the application traffic and exporter leaves; rss uses TH_CF.
 +type AppStage struct {
-+	t      *decEngine
-+	th     []byte
++	t      Engine
 +	leaves [][]byte
 +}
 +
-+func (t *AppStage) ClientApplicationTrafficSecret() []byte {
-+	return bytes.Clone(t.traffic()[0])
-+}
-+
-+func (t *AppStage) ServerApplicationTrafficSecret() []byte {
-+	return bytes.Clone(t.traffic()[1])
-+}
-+
-+func (t *AppStage) ExporterMasterSecret() []byte {
-+	return bytes.Clone(t.traffic()[2])
-+}
-+
 +func (t *AppStage) traffic() [][]byte {
-+	if t.t.x == nil {
++	if t.t == nil {
 +		panic("tls13dec: retired application")
-+	}
-+	if t.leaves == nil {
-+		t.leaves = t.t.deriveN([]output{{"cat", SecretSize}, {"sat", SecretSize}, {"exs", SecretSize}}, "th__", t.th)
 +	}
 +	return t.leaves
 +}
++func (t *AppStage) ClientApplicationTrafficSecret() []byte { return bytes.Clone(t.traffic()[0]) }
++func (t *AppStage) ServerApplicationTrafficSecret() []byte { return bytes.Clone(t.traffic()[1]) }
++func (t *AppStage) ExporterMasterSecret() []byte           { return bytes.Clone(t.traffic()[2]) }
 +
-+// ResumptionMasterSecret derives rss and retires the application trunk.
-+func (t *AppStage) ResumptionMasterSecret(th []byte) []byte {
-+	out := t.t.derive("rss", "th__", th, SecretSize)
-+	t.t.destroy()
-+	t.th = nil
++// Destroy retires the application trunk even when resumption is not needed.
++// Previously returned copies, including the exporter secret, remain usable.
++func (t *AppStage) Destroy() {
++	t.traffic()
++	t.t.Destroy()
++	t.t = nil
 +	for _, leaf := range t.leaves {
 +		clear(leaf)
 +	}
 +	t.leaves = nil
++}
++func (t *AppStage) ResumptionMasterSecret(th []byte) []byte {
++	t.traffic()
++	out := t.t.Derive("rss", th, SecretSize)
++	t.Destroy()
 +	return out
 +}
 +
@@ -2761,13 +3581,21 @@ index 0000000..b9f96d7
 +
 +func (p *Profile) recordKeys(secret []byte, label string, keyLen, ivLen int) (extra, key, iv []byte) {
 +	d := p.initEngine(secret)
-+	defer d.destroy()
-+	values := d.deriveN([]output{{label, SecretSize}, {"key", keyLen + ivLen}}, "", nil)
++	values := d.FinalN([]output{{label, SecretSize}, {"key", keyLen + ivLen}}, nil)
 +	return values[0], values[1][:keyLen], values[1][keyLen:]
 +}
 +
 +func (p *Profile) ResumptionPSK(secret, nonce []byte) []byte {
 +	return p.expand(secret, "rsp", nonce, SecretSize)
++}
++
++// ExporterLabelLimit is the largest label that the profile's exporter
++// accepts with a SecretSize-octet exporter secret.
++func (p *Profile) ExporterLabelLimit() int {
++	if p.exporterLabelLimit != 0 {
++		return p.exporterLabelLimit
++	}
++	return maxFrame
 +}
 +
 +// Exporter first derives a label secret, then binds the context hash.
@@ -2813,7 +3641,6 @@ index 0000000..b9f96d7
 +}
 diff --git a/src/crypto/tls/internal/tls13dec/schedule_test.go b/src/crypto/tls/internal/tls13dec/schedule_test.go
 new file mode 100644
-index 0000000..1dc09e6
 --- /dev/null
 +++ b/src/crypto/tls/internal/tls13dec/schedule_test.go
 @@ -0,0 +1,288 @@
@@ -2946,9 +3773,9 @@ index 0000000..1dc09e6
 +		if !bytes.Equal(a, b) {
 +			t.Errorf("%s: nil and empty shared secrets disagree", tc.name)
 +		}
-+		st := NewEarlyStage(p, psk).e.ratchet()
-+		st.absorb("shs_", nil)
-+		if bytes.Equal(a, st.derive("sht", "th__", th, SecretSize)) {
++		st := NewEarlyStage(p, psk).e.Ratchet()
++		st.Absorb("shs_", nil)
++		if bytes.Equal(a, st.Derive("sht", th, SecretSize)) {
 +			t.Errorf("%s: PSK-only absorbed an empty shs_ item", tc.name)
 +		}
 +	}
@@ -3008,7 +3835,7 @@ index 0000000..1dc09e6
 +			e := NewEarlyStage(tc.profile, ptn(64))
 +			h := e.Handshake(ptn(32), ptn(64))
 +			mustPanic(t, func() { e.BinderKey(false) })
-+			mustPanic(t, func() { e.e.absorb("psk_", nil) })
++			mustPanic(t, func() { e.e.Absorb("psk_", nil) })
 +			mustPanic(t, func() { e.Handshake(nil, nil) })
 +			a := h.Application(ptn(64))
 +			mustPanic(t, func() { h.ClientHandshakeTrafficSecret() })
@@ -3107,10 +3934,9 @@ index 0000000..1dc09e6
 +}
 diff --git a/src/crypto/tls/internal/tls13dec/testdata/appendix-current.json b/src/crypto/tls/internal/tls13dec/testdata/appendix-current.json
 new file mode 100644
-index 0000000..1e64b52
 --- /dev/null
 +++ b/src/crypto/tls/internal/tls13dec/testdata/appendix-current.json
-@@ -0,0 +1,168 @@
+@@ -0,0 +1,247 @@
 +{
 +  "TLS13_SHAKE256": {
 +    "TranscriptHash(\"psk\")": "66eccc8045416ec22d1379ac2298aa749cb0bb86db4fca5578365a7c75bd244a3044aa9ba8ae404b2da7860a2e85af8998ec43aab11c2a117256e29d966eddd7",
@@ -3277,6 +4103,85 @@ index 0000000..1e64b52
 +    "c_hs_traffic (hybrid)": "2b199e54700a4992cc8df58b138564777fa58cfdb09a3cf6f474f78e81ac90e365a64b68ed75e9818dfe48b43b7b76a0b2ee7e2a596b6027ef960dddddcc63b8",
 +    "s_hs_traffic (hybrid)": "ac1e433ba3fd73cb6054ddb95bc43e68a6f98346f5ed157033a38dfa07530c9f7f5163876821a5d73599f13ea12a74a1c53bb3800f845b7eae61eed000d7f237",
 +    "c_ap_traffic (hybrid)": "2c3d56389ed9582a11b61d36ffeee3f78feb25fcd576fa66166314bb465534d4e0beb9c1685e60cab2084b7db9ab0f77d30ec48a8aa8d6efa90af6250157a2b8"
++  },
++  "DUPLEX": {
++    "TranscriptHash(\"psk\")": "68ced33b52672668e960da11aa8a214f786ec8bba642feb48120b4c413de599250e219a151e0a33412fd20d408ff40e62484dbfebb9d513916d0ead5c3d6defe",
++    "TranscriptHash(\"asymmetric ...\")": "8903e4a30203a04f848773bd22e64268a9370acee1c87c935a552b8507dc47cd95f15119ffeb5c3bc62a6f00a85d6e931b3c7c9bcb682bfd5c4b6500b4b6d21a",
++    "TranscriptHash(\"epsk\")": "9333fa09a9fb23511218694c6b44a83c3feaa1d7a644b3f745b4a198f6dadbd020b71a4286dbee2062369fc2580435ed1ec28c9a99a6e3398a469b50fb2f2bc1",
++    "TH_CH0": "8ce8a28c96e1601c1aa8fcc4dcbe37ae1da39584a3d99b361923816b27acab85aafa2fb99e9eec536e6d1d7a8326cf64e4fcff54094be16fae7f1f1e4862727d",
++    "TH_CH": "4d04ddcadef309d940351efa0f8850bdb46bd500b81e38080a9ac7a15db5418ab552c899797daa2eb2ee3fc9c841bb5186243053b5240a6887bc1d505ac43ff7",
++    "TH_SH": "f7dd7e7ae81ce9c3e4a2b5b06ee80b7eb1134042cf26403135a0f79f478b5c25673e7d9bc81fc5fa8eb8ebb62e55d65decd3ca80c3162e50b418951d15076f36",
++    "TH_PRE_SF": "53c23a8f1bcd7cf6b0c9f98547f28a5b78a46993ed759c2d0c7f2ecd074a8d5000f34e02ca2df1dd1457c19280aa7fa805bd98080d6f06a592ef82835ed94acc",
++    "TH_SF": "a3e0515a234d20f5a35d4afe1f034327c45b0ac71275c2cddf8379fb9383d89a82da608a7cd51a0c1ae5104772e80f814403dbb5ce6d365b958d00533af1a494",
++    "TH_CF": "91779f45864417e2b1bc9799ca052341ae8e8879bae468c89b30e4de83d79c89a486e8665aa763bc86b0802bd58b7868e30773fcde2aa5eff6cf17533e418515",
++    "Init() sequence": "0006746c73313320",
++    "Absorb(E,\"psk_\",PSK) contributed": "000470736b5f004068ced33b52672668e960da11aa8a214f786ec8bba642feb48120b4c413de599250e219a151e0a33412fd20d408ff40e62484dbfebb9d513916d0ead5c3d6defe",
++    "c_e_traffic": "119424a3c227269a9a1e8c4a55aa8d772c11f763605a3cc0b9f4aa0ee2a17bb95cbd566b03c47e2da976e62917a33306b6f310cfb246784291be762b16f8b654",
++    "early_exporter_secret": "8a42b97e579519d797f84410cf5672264cc7efe73bcf4108d61db70c017d18271ddf97f6156635ab5564e639400671334f3c154b86fee397179c6f1705d5bff1",
++    "binder_key (rbk)": "dd2f78a638c9c0f98583ce0f4f5669e6db1f61b43e97bbd84e96e1728c8fcf5b96ba08f7b27ba277e1d5f39eab268d4c80ae6db41e181bc8370f9efeb2b59fdf",
++    "Absorb(E,\"psk_\",\"\") contributed": "000470736b5f0000",
++    "finished_key (binder)": "bcfc238e55177b202329701dbdcc19f24f4189c189c638c24b6de0d5892e46c6d5509320dd709f78faf449a9769c5d74797c9f45e1bf9b5f469f6631d73c4882",
++    "binder verify_data": "251ea22ac8487fc0a911dd6947309a3ac80f0d560de8b97debaa6f50582a029b7a453e39c094af9fc35d65b5dfee3ec6e23a058138befc3d6f61e329750e7b90",
++    "binder_key (ebk)": "a1425df5416558430191549c030aff2451e4ea6398c628def491c4f2104a929861a5181d4b48be92b0c3ea4aa3766e0b45c1826e312c5768527f6a056d19cc11",
++    "finished_key (external binder)": "e183ce2b24ca8be482baf1c273be332627099e278979d222916416d1036cb296d64a601327bcc7084c0f22f9021e1ae4de5193c16ecf2a9d7f8c437eb74d95e0",
++    "external binder verify_data": "b822b9bb5bb73c9d81634339db3bfb94707961c201f538fbb8aea3a6544b9bbdd14066d2400208e6dd1b8035a74572248b590b5962a25b44ca0e1369f4088228",
++    "c_hs_traffic": "dbc6938822d29c5961c16207392edb66c110fccc36425f2f8876aebe18c6cc705b8989ebde718ab448faae89277ade28f200cfdb141b2867e01a442476bf762e",
++    "s_hs_traffic": "228d53f8be78513cff4719e65b17853a57d5ba5528ca2d02cb49e9ec6eeefd5213c8604f09608ec4d331afbeac9a31ecea1645ac981b28266a50e94165b18fc4",
++    "finished_key (server)": "a05333de85aab7826fe314847f3a27684f078930024fe91fc25f4b85f79a50ec131b058bf4dd693f83a677d9263a7b8946f0aca428d11069772efc94a43f1393",
++    "server verify_data": "824fd8c761c1147a84553223548328dfd05a32a7689eca75a9c8f542ca0aa74aaad85bf2622961a5522493e90d19678cc8153112199ae8183e31a7bf723e5f63",
++    "finished_key (client)": "3cfe49d96dc4dd0d8eb2385e6f8fc4df443a1680e5f1e1905e302149e6177e5c75732217ddf587b6e5188381a4ec1b3127e86dda5cea7861b7bb1d5b454d95b9",
++    "client verify_data": "74864e7a0165d33adb7d676e880b12ef4551d066c75e9677d571f523b91ad88af740d8f7159dabdb8fdae5864863bdf2831c8cb1ac35d800fd87d977d53733e0",
++    "key_block (client handshake)": "03186de5fd11074ba4b9bed16d1e6be9661bfb7c1578bc16b05314bb",
++    "key_block (server handshake)": "1d47ebf2c15d746fbc9f47a304f7cb0eef2acf6f32851b95ffd71d60",
++    "c_ap_traffic": "77ceb1e3e76550a0b5a8c5c10a19a2035ece0371f895d267e0900fc9e096ee025243d8f49c37089fe5ec40517d588f6ff224efc72eb6778686238222fbc42ed4",
++    "s_ap_traffic": "f93f2bbc9c0843ac1a5faf05e1224395fec1e19d75f0fc66d53ff03d113e7ee07e59cc8ece7f62337dddaa7d24cad015e33f56ad9efde93476fb63acf53155cb",
++    "exporter_secret": "1490be6dcd7cf9991c4eec4de979325c915d3500f02aef6da1878b281037522ae27febf094b5efeb7c27afc3e8fc802b0552d66e10bbdf4e46e342c91b0f6556",
++    "resumption_secret": "a5f816bfb0cc2e7687ab33bea7ca5f6ea99c22b11db1908ac8ccdacfbd4f6aaab4a8762f802c426f96856c6fcaa0cd2e5eebbd6ff7302f559cdde4d130dd0024",
++    "key_block": "5d73440bdd3c6c6afc06b3b24b3ee8c5bc92290b0b7b3c5b4766389c",
++    "write_key = key_block[0..16]": "5d73440bdd3c6c6afc06b3b24b3ee8c5",
++    "write_iv  = key_block[16..28]": "bc92290b0b7b3c5b4766389c",
++    "key_block (server application)": "c5d65343464aacc837f7c7ab128249257e1c93e8b934c08e60967a04",
++    "key_block (early)": "b2418677491e5bb2d08762d3c9aa0806e20c228e40c7725b43cc4676",
++    "app_traffic_secret_1": "a7542b1d544e52e04e198feaf753545d79e2066a3901f21cab69513eab590c7028d3688f172658c4d6b45df572644062d381505d8eb245e5bc0461c33a73d5f8",
++    "server_app_traffic_secret_1": "b9dfd58593abaf9c31ecdf9b4422441360f966c2045c039ddfad582ee03ba16ac93cf64626284a2318fb14903aafd24857721e04d7cb9d48b923a706c9c9888e",
++    "key_block (client generation 1)": "f668cc1e34894846ba2b651b71e5b50636373ddac0fea7dd4b004a1a",
++    "key_block (server generation 1)": "13e9ded31d076f6d2e5e31281315804e295c23743e6e94dea04e14d8",
++    "app_traffic_secret_2 (lookahead)": "3c2c4ef1a7eaf575c5df10e69cddbc84d1a26b59af96fab089da551365f6f45ac568c01c376b6cc1946cd54d127ca9b82297fee23c0c6a8b16dcc69fcab021ee",
++    "server_app_traffic_secret_2 (lookahead)": "cd3ec14321b6c79f5d57e35442ae4b5d9fb1b971a213404822bc756c9b3635d6f5c5422fd4dccfe7bb32273d66935f723613cff4f8080128bb7f72fec3d28da7",
++    "resumption_psk (nonce)": "e4491e0ccad480acde03533f1997dfc1cfcf56506fd28ce862e0326d55d059344019fffccde61e9e9f0aaba11f885c4cac8d64a6e710ad4ea9d29ee2c2bd2275",
++    "resumption_psk (empty nonce)": "c86fc1a69d2317a010135f00f720774116f764cc3cb3f1c78910ebc683aa68737bc1cf1a0d84b3f5de21d95755a8d590fc4eafb5c9dd95ceb4afc628f1b6f40b",
++    "exporter_label_secret": "c5d7deee4b8f8a8603c358162dc3f55d306da028b7e4a9d15f02c13deb3667fff0fef831e597e4d5b14ed2fb0cab8a91bfb8878575ac0fcaac561ad214461cca",
++    "TLS-Exporter (32 octets)": "de704e28cf2bd78361e5ccc8261d662f90899024fba8c329d9b09dd52bea4231",
++    "early_exporter_label_secret": "be5ec54c5e603475fb76fc2194bb3f4bedf4acf300742e3468d42e20e9edd78218dedd3d89abe05b3ac829e85cb6aecbc704f943e1d4287a10ba9ce5aa006a20",
++    "early exporter (32 octets)": "da265513fc7c57d674e64053e56e5861933f7cd6d07a9d35cd8f3b2b556b7eee",
++    "ImportedIdentity": "001565787465726e616c2070736b206964656e74697479000003040100",
++    "ipsk (ipk)": "be6d109a37c8e8ec577097b970b949b70d474dae813ce7e00c30aa1cd6b4c37d50a7fa4c37e58807ce0a2158f36a6be738891a952be2c94f2d0567fc7e920cac",
++    "accept_confirmation": "41ce97c31f0a0032",
++    "hrr_accept_confirmation": "3c07adbaaf974ca3",
++    "Init() sequence (DTLS)": "000664746c733133",
++    "c_hs_traffic (DTLS)": "ab2430c657144cd4a6cdf442d7fb03c731524dbd7addd8173cc3234cbf7acf8e577f942906660234c920693f72621ac032c84426c9fdd49be022c646fc05f592",
++    "c_ap_traffic (DTLS)": "abe5f554fc037140e9d0b8e79434db207d01ef93b0d1093ad9d67a90588a137dba5407392cd3e90eaa31e8bef7f19ba07efe2e6718eb0cc2d6f086b7637aeac8",
++    "key_block (DTLS)": "ed974b76fd15b0ff27a9e3e022751993c73a49c925b292060f56b884",
++    "sn_key (DTLS, Nk=16)": "5225949fa4ff34457463db6dea344cc8",
++    "sn_key (DTLS handshake, Nk=16)": "2888939d87eb4c723591731cb35a025e",
++    "binder_key (ibk)": "3f61ecd4876e321b4f9e5c67c4189d2a1b6066d6037c5123d736fcc4c8556b62fa6cf5d500fed8651b93eb96dec782296666dadb630fd1ebf8362e684cac991c",
++    "finished_key (imported binder)": "a4b9a54488205064213f903dad11346d7a907d47576bd17ec268ccbef6d8ff677f51b3f62f85e24e9a028c836af2518e7151f8a844f615c3d279c431d053b880",
++    "imported binder verify_data": "7c2f87e48a4f394f4a59eff5b2b77dafd278cf01ffe3a06497329ae5aaa20a4f59dd8c330885285a286d42add0ac34c0b55b9ebd6a7f4d204fc81989180f3109",
++    "c_hs_traffic (imported)": "0e4520e1abc1c775a9fbfc40be668edcb36bbc256a87e1ad9125c45083e42aff9cc566fe7dc4c1d7a289a613e466e17f98729ce098509c151c3451498e01605b",
++    "s_hs_traffic (imported)": "38d7e2976630cc592fe0b106af8e493f939b64ff160bfb24e9504ef003a5f3d88b8cdb2ea8b3651a570768baf5fabe6136df4dd5d796b0728fc0fcb69c60eae0",
++    "c_hs_traffic (no PSK)": "547cffb82cd4d7d3d4f657c31967a903511e19f1c63767736a478e7c12673f838310ca48386f8bb1ddb8138a7b0973612e2d5e78d6cf2c58720e014dcf48eebc",
++    "s_hs_traffic (no PSK)": "4d9a17ef0a91dcebb49e7909f74253dbe1f365410cb687438b8d6661daf6d5854e82b1bdba2177fa5e54582df48b3c625ccd03b348757d547be25dc94bec3018",
++    "Handshake Context": "b420183ce6609a436877b2e3f033389aa3de550a3b51ebc55774c5d83f85431fdd7fafb61fbe5fdcea7762c1b40193575a290683120b40c62f4b8833ea3b01aa",
++    "Finished MAC Key": "74340ca3cac183f1946a939eae3638266bf5e30bac959be96716c2e04b76ef0f5fbf91b8efadca86752bb6ecf2e9c02852aa9d4944559d2552c4b53246b14f70",
++    "TranscriptHash(HC || Certificate)": "fb134f50e83086ed0826a03205638f7feedde4eb7224d19c75d265b3c8fa30e66bf071ba10b560d64ce80634376f137e63b62aacc4d99199707ef548e03498e8",
++    "Finished": "55478cd8d3108c27e814aa1ac4aed71e99710a75d0b51ac4e66a05f2b5024bbf6875e353800ed4ce74ea3ac9a2c1f7a1dc41b7916e7d07567831eac0eebd9022",
++    "Finished (empty authenticator)": "616efdc5105b3b59e2ab9999478e1b603a26a05db3029cdd682d0a93823aa08fcf96e562f0b1088b6090dfb5383012af7eade74db5d7342cfa1a5d2ada7649bd",
++    "c_hs_traffic (PSK-only)": "0c729003b195aba84985ae4843cb111be5ed0b35db50633bfa1304c87eff16e48c6e3055edb3997b4853aaf27f3be223ea8ec016c4b7b7241e2a0269371c8c41",
++    "s_hs_traffic (PSK-only)": "874c5bd905f68f7f258257dcc7f3b52d6a1383430e518a3a7a79274bfab03e3a2cd0997726229c09d075c39f5a491749bcafb88d1c15493266148ede3ba1055f",
++    "c_ap_traffic (PSK-only)": "932637a63d3e53bdcb04cd0011f6988fc992b5af6f7580825ca3b33d31237423beaca603e344389805217cfae6a513d21423c9e9d41e63fa4ce2c355630ff6bd",
++    "c_hs_traffic (hybrid)": "020f9610ec8a0c9510703d0fb75de30f69b34f9b3b19243924796984ec1e63e5d64acd0a123118c3752c347196acb2bf0a7ea14c0f083f05d5bdbcb368e37adf",
++    "s_hs_traffic (hybrid)": "26259a49d9199380a2de64a2ecdda0a1b0a032dcaa7211b28866a715b6cc073ae187633896e4c3bffbad4c6501cf59f0560cba475e59da9e91629b71488b5108",
++    "c_ap_traffic (hybrid)": "fe36a11ef6f40a49d04bc0371f32f116656bf367c124b164de6b54ae8230361d0f147373f3ab8bcf2ae39c1b10da25fd3ee38a3624fb0b88e447976f905d955d"
 +  }
 +}
 diff --git a/src/crypto/tls/internal/tls13dec/turboshake.go b/src/crypto/tls/internal/tls13dec/turboshake.go
@@ -3574,7 +4479,6 @@ index 0000000..aa38006
 +}
 diff --git a/src/crypto/tls/internal/tls13dec/vectors_test.go b/src/crypto/tls/internal/tls13dec/vectors_test.go
 new file mode 100644
-index 0000000..6740dd6
 --- /dev/null
 +++ b/src/crypto/tls/internal/tls13dec/vectors_test.go
 @@ -0,0 +1,85 @@
@@ -3616,12 +4520,12 @@ index 0000000..6740dd6
 +	doc := struct {
 +		Note     string       `json:"note"`
 +		Profiles []profileSet `json:"profiles"`
-+	}{Note: "Go fork evaluation of draft-sullivan-tls-xof-schedule appendix inputs from draft-current.md; all values, including input hashes and framing sequences. MAC is Derive(Init(key), mac, message, L). This is vector agreement, not a handshake or an interoperability test."}
++	}{Note: "Go fork evaluation of draft-sullivan-tls-xof-schedule appendix inputs from draft-current.md; all values, including input hashes and framing sequences. MAC is Final(Init(key), mac, message, L). This is vector agreement, not a handshake or an interoperability test."}
 +	var b strings.Builder
 +	b.WriteString("# Go Fork Appendix Evaluation\n\nSource: draft-current.md. Values are hexadecimal.\n\n")
 +	b.WriteString("These are independently evaluated appendix inputs and derived values.\nThis output is not handshake or interoperability evidence.\n\n")
 +	total := 0
-+	for _, p := range []*Profile{TurboSHAKE256, SHAKE256} {
++	for _, p := range []*Profile{TurboSHAKE256, SHAKE256, Duplex} {
 +		values := appendixValues(p)
 +		set := profileSet{Profile: profileNames[p]}
 +		fmt.Fprintf(&b, "## %s\n\n", profileNames[p])
@@ -3643,7 +4547,7 @@ index 0000000..6740dd6
 +	if err := os.WriteFile(filepath.Join(dir, "appendix-test-vectors.md"), []byte(b.String()), 0644); err != nil {
 +		t.Fatal(err)
 +	}
-+	t.Logf("wrote %d appendix values (both profiles) to %s", total, dir)
++	t.Logf("wrote %d appendix values (three profiles) to %s", total, dir)
 +}
 +
 +func TestImportPSKFrameLimit(t *testing.T) {
@@ -3786,10 +4690,9 @@ index 97f4993..1d09ba6 100644
  }
 diff --git a/src/crypto/tls/key_schedule_kdf.go b/src/crypto/tls/key_schedule_kdf.go
 new file mode 100644
-index 0000000..8326f30
 --- /dev/null
 +++ b/src/crypto/tls/key_schedule_kdf.go
-@@ -0,0 +1,281 @@
+@@ -0,0 +1,395 @@
 +// Copyright 2026 The Go Authors. All rights reserved.
 +// Use of this source code is governed by a BSD-style
 +// license that can be found in the LICENSE file.
@@ -3806,13 +4709,13 @@ index 0000000..8326f30
 +	"crypto/internal/fips140/tls13"
 +)
 +
-+// An XOF exporter frames its raw label and binds its uint16 output length.
++// A dec exporter frames its raw label and binds its uint16 output length.
 +var errExporterLength = errors.New("tls: exporter output length must be between 1 and 65535 bytes with this schedule profile")
-+var errExporterLabel = errors.New("tls: exporter label is limited to 65535 bytes with this schedule profile")
++var errExporterLabel = errors.New("tls: exporter label exceeds this schedule profile's input limit")
 +
 +// A tls13Schedule is the TLS 1.3 key schedule of a connection: either RFC
 +// 8446's HKDF schedule over the cipher suite's hash (hkdfSchedule) or the
-+// XOF key schedule of draft-sullivan-tls-xof-schedule negotiated in the
++// dec key schedule of draft-sullivan-tls-xof-schedule negotiated in the
 +// schedule_profile extension (decSchedule). The branch between the two
 +// lives entirely in these two implementations; the handshake drives one
 +// tls13Schedule and never sees which it is.
@@ -3820,13 +4723,13 @@ index 0000000..8326f30
 +// The AEAD is always the RFC 8446 cipher suite's (decoupled from the KDF);
 +// record derivation therefore uses the suite's key length.
 +//
-+// Both schedules bind transcript checkpoints at leaves. The XOF wrapper
++// Both schedules bind transcript checkpoints at leaves. The dec wrapper
 +// saves TH_SH when entering the handshake stage and TH_SF on the first
-+// application-secret request; neither checkpoint enters a trunk or ratchet.
++// application-secret request. tls13dec owns the engine's state transitions.
 +// The HKDF wrapper uses the transcript supplied to each leaf method.
 +type tls13Schedule interface {
 +	// newTranscript returns a fresh transcript hash for this schedule
-+	// (the suite's hash for HKDF, the 64-octet TranscriptHash for an XOF).
++	// (the suite's hash for HKDF, the 64-octet TranscriptHash for dec).
 +	newTranscript() hash.Hash
 +	// echConfirmation derives the ServerHello or HRR acceptance signal.
 +	echConfirmation(random []byte, transcript hash.Hash, hrr bool) []byte
@@ -3866,12 +4769,91 @@ index 0000000..8326f30
 +}
 +
 +// newTLS13Schedule returns the schedule for a connection: RFC 8446 HKDF
-+// over suite.hash when kdf is nil, otherwise the XOF key schedule of kdf.
++// over suite.hash when kdf is nil, otherwise the dec key schedule of kdf.
 +func newTLS13Schedule(suite *cipherSuiteTLS13, kdf *tls13dec.Profile) tls13Schedule {
 +	if kdf == nil {
 +		return &hkdfSchedule{suite: suite}
 +	}
 +	return &decSchedule{p: kdf, keyLen: suite.keyLen}
++}
++
++// tls13ScheduleOwner owns all dec stage state created during a connection's
++// handshake, including offered PSK schedules abandoned during negotiation.
++// Stage transitions retire their predecessors; Close retires anything left.
++// Exporters retain only their profile and a separate exporter-secret copy.
++type tls13ScheduleOwner struct {
++	schedules []*decSchedule
++	running   bool
++}
++
++func (o *tls13ScheduleOwner) own(s tls13Schedule) {
++	d, ok := s.(*decSchedule)
++	if !ok {
++		return
++	}
++	for _, owned := range o.schedules {
++		if owned == d {
++			return
++		}
++	}
++	o.schedules = append(o.schedules, d)
++}
++
++func (o *tls13ScheduleOwner) newSchedule(suite *cipherSuiteTLS13, kdf *tls13dec.Profile) tls13Schedule {
++	// Selecting an incompatible profile rejects an offered PSK. Retire it
++	// now, before an HRR can send the second ClientHello or wait for a reply.
++	for _, d := range o.schedules {
++		if d.early != nil && d.p != kdf {
++			o.retire(d)
++		}
++	}
++	s := newTLS13Schedule(suite, kdf)
++	o.own(s)
++	return s
++}
++
++func (o *tls13ScheduleOwner) retire(s tls13Schedule) {
++	if d, ok := s.(*decSchedule); ok {
++		d.destroy()
++	}
++}
++
++// beginHandshake registers existing schedules and returns the cleanup to defer.
++// Only the outermost handshake closes the owner; the TLS 1.3 client entry is
++// also usable on its own, while normally nested in clientHandshake.
++func (o *tls13ScheduleOwner) beginHandshake(schedules ...tls13Schedule) func() {
++	for _, s := range schedules {
++		o.own(s)
++	}
++	if o.running {
++		return func() {}
++	}
++	o.running = true
++	return func() {
++		o.running = false
++		o.Close()
++	}
++}
++
++// finishStep registers the step's schedules and returns the cleanup to defer.
++// It retires s when its last consumer returns, including on error, while
++// retained schedules remain owned until Close at the end of the handshake.
++func (o *tls13ScheduleOwner) finishStep(s tls13Schedule, retained ...tls13Schedule) func() {
++	for _, r := range retained {
++		o.own(r)
++	}
++	o.own(s)
++	return func() { o.retire(s) }
++}
++
++// Close erases every remaining stage, including the early stage's E0 branch.
++// It is idempotent. Traffic, resumption, and exporter secrets are separate copies.
++func (o *tls13ScheduleOwner) Close() {
++	for _, d := range o.schedules {
++		o.retire(d)
++	}
++	clear(o.schedules)
++	o.schedules = nil
 +}
 +
 +type hkdfSchedule struct {
@@ -3962,16 +4944,44 @@ index 0000000..8326f30
 +	early  *tls13dec.EarlyStage
 +	hs     *tls13dec.HandshakeStage
 +	app    *tls13dec.AppStage
++	ended  bool
++}
++
++func (d *decSchedule) destroy() {
++	if d.early != nil {
++		d.early.Destroy()
++		d.early = nil
++	}
++	if d.hs != nil {
++		d.hs.Destroy()
++		d.hs = nil
++	}
++	if d.app != nil {
++		d.app.Destroy()
++		d.app = nil
++	}
++	d.ended = true
++}
++
++func (d *decSchedule) requireLive() {
++	if d.ended {
++		panic("tls: retired dec schedule")
++	}
 +}
 +
 +func (d *decSchedule) newTranscript() hash.Hash { return d.p.NewTranscriptHash() }
 +func (d *decSchedule) secretLen() int           { return tls13dec.SecretSize }
 +
 +func (d *decSchedule) setPSK(psk []byte) {
++	d.requireLive()
++	if d.early != nil {
++		d.early.Destroy()
++	}
 +	d.early = tls13dec.NewEarlyStage(d.p, psk)
 +}
 +
 +func (d *decSchedule) ensureEarly() {
++	d.requireLive()
 +	if d.early == nil {
 +		d.early = tls13dec.NewEarlyStage(d.p, nil)
 +	}
@@ -3992,6 +5002,7 @@ index 0000000..8326f30
 +func (d *decSchedule) deriveHandshake(sharedKey [][]byte, transcript hash.Hash) {
 +	d.ensureEarly()
 +	d.hs = d.early.HandshakeComponents(sharedKey, transcript.Sum(nil))
++	d.early = nil
 +}
 +
 +func (d *decSchedule) clientHandshakeTrafficSecret(hash.Hash) []byte {
@@ -4002,8 +5013,10 @@ index 0000000..8326f30
 +}
 +
 +func (d *decSchedule) ensureApp(transcript hash.Hash) {
++	d.requireLive()
 +	if d.app == nil {
 +		d.app = d.hs.Application(transcript.Sum(nil))
++		d.hs = nil
 +	}
 +}
 +
@@ -4016,20 +5029,24 @@ index 0000000..8326f30
 +	return d.app.ServerApplicationTrafficSecret()
 +}
 +func (d *decSchedule) resumptionMasterSecret(transcript hash.Hash) []byte {
-+	// TH_CF is this leaf's context; TH_SF is not part of its path.
-+	return d.app.ResumptionMasterSecret(transcript.Sum(nil))
++	// TH_CF is this leaf's context; tls13dec preserves earlier stage calls.
++	out := d.app.ResumptionMasterSecret(transcript.Sum(nil))
++	d.app = nil
++	d.ended = true
++	return out
 +}
 +func (d *decSchedule) exporter(transcript hash.Hash) func(string, []byte, int) ([]byte, error) {
 +	d.ensureApp(transcript)
 +	expMaster := d.app.ExporterMasterSecret()
++	p := d.p
 +	return func(label string, context []byte, length int) ([]byte, error) {
 +		if length < 1 || length > 0xFFFF {
 +			return nil, errExporterLength
 +		}
-+		if len(label) > 65535 {
++		if len(label) > p.ExporterLabelLimit() {
 +			return nil, errExporterLabel
 +		}
-+		return d.p.Exporter(expMaster, label, context, length), nil
++		return p.Exporter(expMaster, label, context, length), nil
 +	}
 +}
 +
@@ -4073,10 +5090,9 @@ index 0000000..8326f30
 +}
 diff --git a/src/crypto/tls/key_schedule_kdf_test.go b/src/crypto/tls/key_schedule_kdf_test.go
 new file mode 100644
-index 0000000..81d7bc1
 --- /dev/null
 +++ b/src/crypto/tls/key_schedule_kdf_test.go
-@@ -0,0 +1,310 @@
+@@ -0,0 +1,338 @@
 +// Copyright 2026 The Go Authors. All rights reserved.
 +// Use of this source code is governed by a BSD-style
 +// license that can be found in the LICENSE file.
@@ -4087,8 +5103,10 @@ index 0000000..81d7bc1
 +	"bytes"
 +	"crypto/rand"
 +	"crypto/tls/internal/tls13dec"
++	"encoding/binary"
 +	"encoding/hex"
 +	"encoding/json"
++	"fmt"
 +	"os"
 +	"testing"
 +
@@ -4108,6 +5126,7 @@ index 0000000..81d7bc1
 +	}
 +	for name, p := range map[string]*tls13dec.Profile{
 +		"TLS13_SHAKE256": tls13dec.SHAKE256, "TLS13_TURBOSHAKE256": tls13dec.TurboSHAKE256,
++		"DUPLEX": tls13dec.Duplex,
 +	} {
 +		t.Run(name, func(t *testing.T) {
 +			values := fixture[name]
@@ -4212,8 +5231,8 @@ index 0000000..81d7bc1
 +		checkEqual(t, "iv", gv, wv)
 +	})
 +
-+	for _, prof := range []*tls13dec.Profile{tls13dec.TurboSHAKE256, tls13dec.SHAKE256} {
-+		t.Run("XOF", func(t *testing.T) {
++	for _, prof := range []*tls13dec.Profile{tls13dec.TurboSHAKE256, tls13dec.SHAKE256, tls13dec.Duplex} {
++		t.Run(fmt.Sprintf("%04x", kdfForProfile(prof)), func(t *testing.T) {
 +			sched := newTLS13Schedule(suite, prof)
 +			thSH := prof.NewTranscriptHash()
 +			thSH.Write([]byte("vector transcript: TH_SH"))
@@ -4251,7 +5270,7 @@ index 0000000..81d7bc1
 +}
 +
 +func TestDecKeyUpdate(t *testing.T) {
-+	for _, p := range []*tls13dec.Profile{tls13dec.SHAKE256, tls13dec.TurboSHAKE256} {
++	for _, p := range []*tls13dec.Profile{tls13dec.SHAKE256, tls13dec.TurboSHAKE256, tls13dec.Duplex} {
 +		for _, id := range []uint16{TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256} {
 +			suite := cipherSuiteTLS13ByID(id)
 +			c := &Conn{kdf: p, cipherSuite: id, vers: VersionTLS13}
@@ -4267,6 +5286,30 @@ index 0000000..81d7bc1
 +				checkEqual(t, "updated traffic secret", c.in.trafficSecret, next)
 +				secret = next
 +			}
++		}
++	}
++}
++
++// Appendix vectors keep their specified ImportedIdentity target. An import
++// for a negotiated connection binds that connection's actual identifier.
++func TestDecImportedPSKTarget(t *testing.T) {
++	for _, id := range []uint16{scheduleTLS13TurboSHAKE256, scheduleTLS13SHAKE256, scheduleTLS13Duplex} {
++		p, selected := selectScheduleProfile([]uint16{id})
++		identity := []byte("external psk identity")
++		encoded := binary.BigEndian.AppendUint16(nil, uint16(len(identity)))
++		encoded = append(encoded, identity...)
++		encoded = binary.BigEndian.AppendUint16(encoded, 0) // empty context
++		encoded = binary.BigEndian.AppendUint16(encoded, VersionTLS13)
++		encoded = binary.BigEndian.AppendUint16(encoded, kdfForProfile(p))
++		if got := binary.BigEndian.Uint16(encoded[len(encoded)-2:]); got != selected {
++			t.Fatalf("import target = %04x, negotiated = %04x", got, selected)
++		}
++		epsk := p.TranscriptHash([]byte("epsk"))
++		key := p.ImportPSK(epsk, encoded)
++		other := bytes.Clone(encoded)
++		other[len(other)-1] ^= 1
++		if bytes.Equal(key, p.ImportPSK(epsk, other)) {
++			t.Fatalf("%04x import did not bind target_kdf", id)
 +		}
 +	}
 +}
@@ -4368,6 +5411,7 @@ index 0000000..81d7bc1
 +	}{
 +		{"TurboSHAKE256", tls13dec.TurboSHAKE256},
 +		{"SHAKE256", tls13dec.SHAKE256},
++		{"Duplex", tls13dec.Duplex},
 +	} {
 +		t.Run(tc.name, func(t *testing.T) {
 +			th := tc.p.NewTranscriptHash()
@@ -4387,12 +5431,411 @@ index 0000000..81d7bc1
 +		})
 +	}
 +}
+diff --git a/src/crypto/tls/schedule_erasure_test.go b/src/crypto/tls/schedule_erasure_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/crypto/tls/schedule_erasure_test.go
+@@ -0,0 +1,235 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package tls
++
++import (
++	"bytes"
++	"context"
++	"crypto/tls/internal/tls13dec"
++	"errors"
++	"fmt"
++	"io"
++	"strings"
++	"testing"
++)
++
++func expectRetiredStage(t *testing.T, f func()) {
++	t.Helper()
++	defer func() {
++		if r := recover(); r == nil || !strings.Contains(fmt.Sprint(r), "retired") {
++			t.Errorf("stage use after retirement panicked with %v, want retired stage", r)
++		}
++	}()
++	f()
++}
++
++func TestClientAbandonedEarlyStage(t *testing.T) {
++	for _, p := range []*tls13dec.Profile{tls13dec.SHAKE256, tls13dec.TurboSHAKE256, tls13dec.Duplex} {
++		for _, path := range []string{"accepted", "rejected", "invalid identity", "handshake error"} {
++			t.Run(fmt.Sprintf("%04x/%s", kdfForProfile(p), path), func(t *testing.T) {
++				suite := cipherSuiteTLS13ByID(TLS_AES_128_GCM_SHA256)
++				early := newTLS13Schedule(suite, p).(*decSchedule)
++				psk := bytes.Repeat([]byte{42}, 64)
++				early.setPSK(psk)
++				early.resumptionBinder(early.newTranscript())
++				abandoned := early.early
++				c := Client(&discardConn{}, &Config{})
++				c.kdf = p
++				hs := &clientHandshakeStateTLS13{
++					c: c, suite: suite, earlySecret: early,
++					masterSecret: newTLS13Schedule(suite, p),
++					hello:        &clientHelloMsg{keyShares: []keyShare{{group: X25519}}, pskIdentities: []pskIdentity{{label: []byte("ticket")}}},
++					serverHello:  &serverHelloMsg{serverShare: keyShare{group: X25519}, selectedIdentityPresent: path != "rejected"},
++					session:      &SessionState{cipherSuite: suite.id, scheduleProfile: kdfForProfile(p), secret: psk},
++				}
++				var err error
++				if path == "handshake error" {
++					err = hs.handshake() // Missing key share private key.
++				} else {
++					if path == "invalid identity" {
++						hs.serverHello.selectedIdentity = 1
++					}
++					err = hs.processServerHello()
++				}
++				wantError := path == "invalid identity" || path == "handshake error"
++				if (err != nil) != wantError {
++					t.Fatalf("error = %v, want error %v", err, wantError)
++				}
++				expectRetiredStage(t, func() { abandoned.BinderKey(false) })
++				expectRetiredStage(t, func() { abandoned.ClientEarlyTrafficSecret(make([]byte, 64)) })
++				expectRetiredStage(t, func() { abandoned.Handshake(nil, nil) })
++				if !bytes.Equal(psk, bytes.Repeat([]byte{42}, 64)) {
++					t.Fatal("cleanup changed the cached session PSK")
++				}
++				if path == "accepted" {
++					hs.masterSecret.deriveHandshake([][]byte{make([]byte, 32)}, early.newTranscript())
++				}
++			})
++		}
++	}
++}
++
++type erasureEOFConn struct{ discardConn }
++
++func (*erasureEOFConn) Read([]byte) (int, error) { return 0, io.EOF }
++
++func TestClientRetiresEarlyStageOnHRR(t *testing.T) {
++	for _, p := range []*tls13dec.Profile{tls13dec.SHAKE256, tls13dec.TurboSHAKE256, tls13dec.Duplex} {
++		for _, compatible := range []bool{false, true} {
++			t.Run(fmt.Sprintf("%04x/compatible=%v", kdfForProfile(p), compatible), func(t *testing.T) {
++				c := Client(&erasureEOFConn{}, &Config{InsecureSkipVerify: true, CurvePreferences: []CurveID{X25519}})
++				c.vers = VersionTLS13
++				hello, keys, _, err := c.makeClientHello()
++				if err != nil {
++					t.Fatal(err)
++				}
++				hello.scheduleProfiles = []uint16{kdfForProfile(p)}
++				hello.pskIdentities = []pskIdentity{{label: []byte("ticket")}}
++				hello.pskBinders = [][]byte{make([]byte, tls13dec.MACSize)}
++				suite := cipherSuiteTLS13ByID(TLS_AES_128_GCM_SHA256)
++				psk := bytes.Repeat([]byte{42}, 64)
++				early := newTLS13Schedule(suite, p).(*decSchedule)
++				early.setPSK(psk)
++				early.resumptionBinder(early.newTranscript())
++				abandoned := early.early
++				hrr := &serverHelloMsg{
++					vers: VersionTLS12, supportedVersion: VersionTLS13,
++					cipherSuite: suite.id, random: helloRetryRequestRandom,
++					sessionId: hello.sessionId, cookie: []byte("cookie"),
++				}
++				if compatible {
++					hrr.scheduleProfile, hrr.scheduleProfileSelected = kdfForProfile(p), true
++				}
++				hs := &clientHandshakeStateTLS13{
++					c: c, ctx: context.Background(), hello: hello, serverHello: hrr,
++					keyShareKeys: keys, earlySecret: early,
++					session: &SessionState{cipherSuite: suite.id, scheduleProfile: kdfForProfile(p), secret: psk},
++				}
++				if err := hs.handshake(); !errors.Is(err, io.EOF) {
++					t.Fatalf("handshake error = %v, want EOF after second ClientHello", err)
++				}
++				if !bytes.Equal(hs.hello.cookie, hrr.cookie) || (len(hs.hello.pskIdentities) != 0) != compatible {
++					t.Fatal("HRR did not preserve the expected PSK offer")
++				}
++				expectRetiredStage(t, func() { abandoned.BinderKey(false) })
++				expectRetiredStage(t, func() { abandoned.ClientEarlyTrafficSecret(make([]byte, 64)) })
++				expectRetiredStage(t, func() { abandoned.Handshake(nil, nil) })
++			})
++		}
++	}
++}
++
++func TestClientRetiresApplicationStage(t *testing.T) {
++	for _, p := range []*tls13dec.Profile{tls13dec.SHAKE256, tls13dec.TurboSHAKE256, tls13dec.Duplex} {
++		for _, mode := range []string{"no cache", "tickets disabled", "tickets enabled"} {
++			t.Run(fmt.Sprintf("%04x/%s", kdfForProfile(p), mode), func(t *testing.T) {
++				config := &Config{SessionTicketsDisabled: mode == "tickets disabled"}
++				if mode != "no cache" {
++					config.ClientSessionCache = NewLRUClientSessionCache(1)
++				}
++				c := Client(&discardConn{}, config)
++				c.vers, c.kdf, c.buffering = VersionTLS13, p, true
++				suite := cipherSuiteTLS13ByID(TLS_AES_128_GCM_SHA256)
++				s := newTLS13Schedule(suite, p).(*decSchedule)
++				th := s.newTranscript()
++				s.deriveHandshake([][]byte{make([]byte, 32)}, th)
++				c.setWriteTrafficSecret(suite, QUICEncryptionLevelHandshake, s.clientHandshakeTrafficSecret(th))
++				traffic := s.clientApplicationTrafficSecret(th)
++				retired := s.app
++				export := s.exporter(th)
++				want, err := export("label", nil, 32)
++				if err != nil {
++					t.Fatal(err)
++				}
++				hs := &clientHandshakeStateTLS13{c: c, suite: suite, masterSecret: s, transcript: th, trafficSecret: traffic}
++				if err := hs.sendClientFinished(); err != nil {
++					t.Fatal(err)
++				}
++				expectRetiredStage(t, func() { retired.ClientApplicationTrafficSecret() })
++				expectRetiredStage(t, func() { retired.ServerApplicationTrafficSecret() })
++				expectRetiredStage(t, func() { retired.ResumptionMasterSecret(nil) })
++				got, err := export("label", nil, 32)
++				if err != nil || !bytes.Equal(got, want) {
++					t.Fatalf("exporter changed after retirement: %x, %v", got, err)
++				}
++				if (len(c.resumptionSecret) != 0) != (mode == "tickets enabled") {
++					t.Fatal("resumption secret availability changed")
++				}
++			})
++		}
++	}
++}
++
++type erasureKeyLogWriter func([]byte) (int, error)
++
++func (w erasureKeyLogWriter) Write(b []byte) (int, error) { return w(b) }
++
++func TestServerRetiresApplicationStageOnError(t *testing.T) {
++	for _, p := range []*tls13dec.Profile{tls13dec.SHAKE256, tls13dec.TurboSHAKE256, tls13dec.Duplex} {
++		t.Run(fmt.Sprintf("%04x", kdfForProfile(p)), func(t *testing.T) {
++			client := Client(&discardConn{}, &Config{InsecureSkipVerify: true, CurvePreferences: []CurveID{X25519}})
++			hello, _, _, err := client.makeClientHello()
++			if err != nil {
++				t.Fatal(err)
++			}
++			hello.scheduleProfiles = []uint16{kdfForProfile(p)}
++			config := testConfig.Clone()
++			config.SessionTicketsDisabled = true
++			c := Server(&discardConn{}, config)
++			c.vers = VersionTLS13
++			hs := &serverHandshakeStateTLS13{c: c, ctx: context.Background(), clientHello: hello}
++			var abandoned *tls13dec.AppStage
++			writeError := errors.New("stop after application derivation")
++			config.KeyLogWriter = erasureKeyLogWriter(func(b []byte) (int, error) {
++				if s := hs.handshakeSecret.(*decSchedule); s.app != nil {
++					abandoned = s.app
++					return 0, writeError
++				}
++				return len(b), nil
++			})
++			if err := hs.handshake(); !errors.Is(err, writeError) {
++				t.Fatalf("handshake error = %v, want key log error", err)
++			}
++			if abandoned == nil {
++				t.Fatal("did not reach application stage")
++			}
++			expectRetiredStage(t, func() { abandoned.ClientApplicationTrafficSecret() })
++			expectRetiredStage(t, func() { abandoned.ServerApplicationTrafficSecret() })
++			expectRetiredStage(t, func() { abandoned.ResumptionMasterSecret(nil) })
++		})
++	}
++}
++
++func TestServerRetiresApplicationStageWithoutTickets(t *testing.T) {
++	for _, p := range []*tls13dec.Profile{tls13dec.SHAKE256, tls13dec.TurboSHAKE256, tls13dec.Duplex} {
++		t.Run(fmt.Sprintf("%04x", kdfForProfile(p)), func(t *testing.T) {
++			suite := cipherSuiteTLS13ByID(TLS_AES_128_GCM_SHA256)
++			s := newTLS13Schedule(suite, p).(*decSchedule)
++			th := s.newTranscript()
++			s.deriveHandshake([][]byte{make([]byte, 32)}, th)
++			c := Server(&discardConn{}, &Config{SessionTicketsDisabled: true})
++			c.in.trafficSecret = s.clientHandshakeTrafficSecret(th)
++			export := s.exporter(th)
++			retired := s.app
++			want, err := export("label", nil, 32)
++			if err != nil {
++				t.Fatal(err)
++			}
++			hs := &serverHandshakeStateTLS13{c: c, suite: suite, handshakeSecret: s, transcript: th}
++			if err := hs.sendSessionTickets(); err != nil {
++				t.Fatal(err)
++			}
++			expectRetiredStage(t, func() { retired.ClientApplicationTrafficSecret() })
++			expectRetiredStage(t, func() { retired.ResumptionMasterSecret(nil) })
++			got, err := export("label", nil, 32)
++			if err != nil || !bytes.Equal(got, want) {
++				t.Fatalf("exporter changed after retirement: %x, %v", got, err)
++			}
++			if len(c.resumptionSecret) != tls13dec.SecretSize {
++				t.Fatal("server resumption secret availability changed")
++			}
++		})
++	}
++}
+diff --git a/src/crypto/tls/schedule_owner_test.go b/src/crypto/tls/schedule_owner_test.go
+new file mode 100644
+--- /dev/null
++++ b/src/crypto/tls/schedule_owner_test.go
+@@ -0,0 +1,155 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package tls
++
++import (
++	"bytes"
++	"context"
++	"crypto/tls/internal/tls13dec"
++	"errors"
++	"fmt"
++	"io"
++	"testing"
++)
++
++func TestDecScheduleReplacedEarlyStage(t *testing.T) {
++	for _, p := range []*tls13dec.Profile{tls13dec.SHAKE256, tls13dec.TurboSHAKE256, tls13dec.Duplex} {
++		t.Run(fmt.Sprintf("%04x", kdfForProfile(p)), func(t *testing.T) {
++			s := newTLS13Schedule(cipherSuiteTLS13ByID(TLS_AES_128_GCM_SHA256), p).(*decSchedule)
++			psk := bytes.Repeat([]byte{42}, tls13dec.SecretSize)
++			s.setPSK(psk)
++			s.resumptionBinder(s.newTranscript())
++			early := s.early
++			s.setPSK(psk)
++			expectRetiredStage(t, func() { early.BinderKey(false) })
++			expectRetiredStage(t, func() { early.ClientEarlyTrafficSecret(make([]byte, 64)) })
++			if !bytes.Equal(psk, bytes.Repeat([]byte{42}, tls13dec.SecretSize)) {
++				t.Fatal("retirement changed the cached PSK")
++			}
++		})
++	}
++}
++
++func TestScheduleOwnerClose(t *testing.T) {
++	for _, p := range []*tls13dec.Profile{tls13dec.SHAKE256, tls13dec.TurboSHAKE256, tls13dec.Duplex} {
++		t.Run(fmt.Sprintf("%04x", kdfForProfile(p)), func(t *testing.T) {
++			var owner tls13ScheduleOwner
++			suite := cipherSuiteTLS13ByID(TLS_AES_128_GCM_SHA256)
++			psk := bytes.Repeat([]byte{42}, tls13dec.SecretSize)
++			var early []*tls13dec.EarlyStage
++			for _, traffic := range []bool{false, true} {
++				s := owner.newSchedule(suite, p).(*decSchedule)
++				s.setPSK(psk)
++				s.resumptionBinder(s.newTranscript())
++				if traffic {
++					s.clientEarlyTrafficSecret(s.newTranscript())
++				}
++				early = append(early, s.early)
++			}
++			h := owner.newSchedule(suite, p).(*decSchedule)
++			h.deriveHandshake([][]byte{make([]byte, 32)}, h.newTranscript())
++			handshake := h.hs
++			a := owner.newSchedule(suite, p).(*decSchedule)
++			a.deriveHandshake([][]byte{make([]byte, 32)}, a.newTranscript())
++			export := a.exporter(a.newTranscript())
++			application := a.app
++			want, err := export("label", nil, 32)
++			if err != nil {
++				t.Fatal(err)
++			}
++			owner.Close()
++			owner.Close()
++			for _, stage := range early {
++				expectRetiredStage(t, func() { stage.BinderKey(false) })
++				expectRetiredStage(t, func() { stage.ClientEarlyTrafficSecret(make([]byte, 64)) })
++				expectRetiredStage(t, func() { stage.Handshake(nil, nil) })
++			}
++			expectRetiredStage(t, func() { handshake.ClientHandshakeTrafficSecret() })
++			expectRetiredStage(t, func() { application.ClientApplicationTrafficSecret() })
++			expectRetiredStage(t, func() { application.ResumptionMasterSecret(nil) })
++			got, err := export("label", nil, 32)
++			if err != nil || !bytes.Equal(got, want) {
++				t.Fatalf("exporter changed after Close: %x, %v", got, err)
++			}
++			if !bytes.Equal(psk, bytes.Repeat([]byte{42}, tls13dec.SecretSize)) {
++				t.Fatal("Close changed the cached PSK")
++			}
++		})
++	}
++}
++
++func TestScheduleOwnerRetiresIncompatibleEarlyStage(t *testing.T) {
++	for _, p := range []*tls13dec.Profile{tls13dec.SHAKE256, tls13dec.TurboSHAKE256, tls13dec.Duplex} {
++		t.Run(fmt.Sprintf("%04x", kdfForProfile(p)), func(t *testing.T) {
++			var owner tls13ScheduleOwner
++			defer owner.Close()
++			suite := cipherSuiteTLS13ByID(TLS_AES_128_GCM_SHA256)
++			offered := owner.newSchedule(suite, p).(*decSchedule)
++			offered.setPSK(bytes.Repeat([]byte{42}, tls13dec.SecretSize))
++			offered.resumptionBinder(offered.newTranscript())
++			early := offered.early
++
++			// A compatible HRR still needs the offered schedule for its binder.
++			owner.newSchedule(suite, p)
++			early.BinderKey(false)
++			// Selecting HKDF rejects the PSK before the second ClientHello.
++			owner.newSchedule(suite, nil)
++			expectRetiredStage(t, func() { early.BinderKey(false) })
++			expectRetiredStage(t, func() { early.ClientEarlyTrafficSecret(make([]byte, 64)) })
++		})
++	}
++}
++
++type scheduleOwnerReadConn struct {
++	discardConn
++	beforeRead func()
++}
++
++func (c *scheduleOwnerReadConn) Read([]byte) (int, error) {
++	c.beforeRead()
++	return 0, io.EOF
++}
++
++func TestClientRetiresRejectedEarlyStageBeforeHRRRead(t *testing.T) {
++	for _, p := range []*tls13dec.Profile{tls13dec.SHAKE256, tls13dec.TurboSHAKE256, tls13dec.Duplex} {
++		t.Run(fmt.Sprintf("%04x", kdfForProfile(p)), func(t *testing.T) {
++			conn := &scheduleOwnerReadConn{}
++			c := Client(conn, &Config{InsecureSkipVerify: true, CurvePreferences: []CurveID{X25519}})
++			c.vers = VersionTLS13
++			hello, keys, _, err := c.makeClientHello()
++			if err != nil {
++				t.Fatal(err)
++			}
++			hello.scheduleProfiles = []uint16{kdfForProfile(p)}
++			hello.pskIdentities = []pskIdentity{{label: []byte("ticket")}}
++			hello.pskBinders = [][]byte{make([]byte, tls13dec.MACSize)}
++			suite := cipherSuiteTLS13ByID(TLS_AES_128_GCM_SHA256)
++			psk := bytes.Repeat([]byte{42}, tls13dec.SecretSize)
++			early := c.scheduleOwner.newSchedule(suite, p).(*decSchedule)
++			early.setPSK(psk)
++			early.resumptionBinder(early.newTranscript())
++			abandoned := early.early
++			read := false
++			conn.beforeRead = func() {
++				read = true
++				expectRetiredStage(t, func() { abandoned.BinderKey(false) })
++				expectRetiredStage(t, func() { abandoned.ClientEarlyTrafficSecret(make([]byte, 64)) })
++			}
++			hs := &clientHandshakeStateTLS13{
++				c: c, ctx: context.Background(), hello: hello, keyShareKeys: keys,
++				earlySecret: early,
++				session:     &SessionState{cipherSuite: suite.id, scheduleProfile: kdfForProfile(p), secret: psk},
++				serverHello: &serverHelloMsg{
++					vers: VersionTLS12, supportedVersion: VersionTLS13,
++					cipherSuite: suite.id, random: helloRetryRequestRandom,
++					sessionId: hello.sessionId, cookie: []byte("cookie"),
++				},
++			}
++			if err := hs.handshake(); !errors.Is(err, io.EOF) || !read {
++				t.Fatalf("handshake error = %v, reached HRR read = %v", err, read)
++			}
++		})
++	}
++}
 diff --git a/src/crypto/tls/schedule_profile.go b/src/crypto/tls/schedule_profile.go
 new file mode 100644
-index 0000000..1ad5788
 --- /dev/null
 +++ b/src/crypto/tls/schedule_profile.go
-@@ -0,0 +1,68 @@
+@@ -0,0 +1,75 @@
 +// Copyright 2026 The Go Authors. All rights reserved.
 +// Use of this source code is governed by a BSD-style
 +// license that can be found in the LICENSE file.
@@ -4402,7 +5845,7 @@ index 0000000..1ad5788
 +import "crypto/tls/internal/tls13dec"
 +
 +// This file maps the schedule_profile TLS KDF Identifiers of
-+// draft-sullivan-tls-xof-schedule to the XOF profiles of
++// draft-sullivan-tls-xof-schedule to the dec profiles of
 +// crypto/tls/internal/tls13dec, and selects the negotiated KDF. It is
 +// the KDF-negotiation counterpart to the cipher-suite (AEAD) selection:
 +// the AEAD comes from the RFC 8446 cipher suite, the KDF from the
@@ -4410,17 +5853,19 @@ index 0000000..1ad5788
 +// HKDF over the cipher suite's hash (the extension was absent or offered
 +// no supported KDF).
 +//
-+// The code points are experimental TLS KDF Identifiers shared with altkdf-rs;
-+// IANA assignment is TBD (draft "IANA Considerations").
++// The XOF code points are experimental identifiers shared with altkdf-rs;
++// IANA assignment is TBD (draft "IANA Considerations"). The duplex appendix
++// has no code point; this stack uses the Private Use identifier 0xff00.
 +
 +const (
 +	scheduleTLS13TurboSHAKE256 uint16 = 0x0100
 +	scheduleTLS13SHAKE256      uint16 = 0x0101
++	scheduleTLS13Duplex        uint16 = 0xff00
 +)
 +
-+// decProfileForKDF returns the XOF profile for a TLS KDF
-+// Identifier, or nil if the identifier is not an XOF KDF this
-+// implementation supports (including HKDF_SHA256/384, which have no XOF
++// decProfileForKDF returns the dec profile for a TLS KDF
++// Identifier, or nil if the identifier is not a dec KDF this
++// implementation supports (including HKDF_SHA256/384, which have no dec
 +// profile and run the RFC 8446 schedule).
 +func decProfileForKDF(id uint16) *tls13dec.Profile {
 +	switch id {
@@ -4428,26 +5873,31 @@ index 0000000..1ad5788
 +		return tls13dec.TurboSHAKE256
 +	case scheduleTLS13SHAKE256:
 +		return tls13dec.SHAKE256
++	case scheduleTLS13Duplex:
++		return tls13dec.Duplex
 +	}
 +	return nil
 +}
 +
-+// kdfForProfile returns the TLS KDF Identifier code point of an XOF
++// kdfForProfile returns the TLS KDF Identifier code point of a dec
 +// profile, for the ServerHello/HelloRetryRequest selection and ticket binding.
 +func kdfForProfile(p *tls13dec.Profile) uint16 {
 +	switch p {
 +	case nil:
 +		return 0
++	case tls13dec.TurboSHAKE256:
++		return scheduleTLS13TurboSHAKE256
 +	case tls13dec.SHAKE256:
 +		return scheduleTLS13SHAKE256
-+	default:
-+		return scheduleTLS13TurboSHAKE256
++	case tls13dec.Duplex:
++		return scheduleTLS13Duplex
 +	}
++	panic("tls: profile has no TLS KDF Identifier")
 +}
 +
 +// selectScheduleProfile chooses the KDF the server negotiates from the
 +// client's offered schedule_profile list, in the client's preference
-+// order, restricted to the XOF KDFs this implementation supports. It
++// order, restricted to the dec KDFs this implementation supports. It
 +// returns the selected profile and its code point, or (nil, 0) to run
 +// the RFC 8446 HKDF schedule.
 +//
@@ -4463,10 +5913,9 @@ index 0000000..1ad5788
 +}
 diff --git a/src/crypto/tls/schedule_profile_test.go b/src/crypto/tls/schedule_profile_test.go
 new file mode 100644
-index 0000000..e7b4114
 --- /dev/null
 +++ b/src/crypto/tls/schedule_profile_test.go
-@@ -0,0 +1,122 @@
+@@ -0,0 +1,137 @@
 +// Copyright 2026 The Go Authors. All rights reserved.
 +// Use of this source code is governed by a BSD-style
 +// license that can be found in the LICENSE file.
@@ -4484,7 +5933,7 @@ index 0000000..e7b4114
 +
 +func TestRequireScheduleProfile(t *testing.T) {
 +	for _, required := range []bool{false, true} {
-+		for _, selected := range []uint16{0, scheduleTLS13TurboSHAKE256, scheduleTLS13SHAKE256} {
++		for _, selected := range []uint16{0, scheduleTLS13TurboSHAKE256, scheduleTLS13SHAKE256, scheduleTLS13Duplex} {
 +			t.Run(fmt.Sprintf("required=%v/selected=%04x", required, selected), func(t *testing.T) {
 +				config := &Config{requireScheduleProfile: required}
 +				c := Client(&discardConn{}, config)
@@ -4495,7 +5944,7 @@ index 0000000..e7b4114
 +					},
 +				}
 +				err := hs.checkScheduleOffer(&clientHelloMsg{
-+					scheduleProfiles: []uint16{scheduleTLS13TurboSHAKE256, scheduleTLS13SHAKE256},
++					scheduleProfiles: []uint16{scheduleTLS13TurboSHAKE256, scheduleTLS13SHAKE256, scheduleTLS13Duplex},
 +				})
 +				if required && selected == 0 {
 +					if err == nil || !errors.Is(c.out.err, alertHandshakeFailure) {
@@ -4515,6 +5964,12 @@ index 0000000..e7b4114
 +// TestSelectScheduleProfile checks the server's KDF selection over the
 +// client's offered schedule_profile list.
 +func TestSelectScheduleProfile(t *testing.T) {
++	if p, id := selectScheduleProfile([]uint16{0xff00, 0x0101, 0x0100}); p != tls13dec.Duplex || id != 0xff00 {
++		t.Errorf("offer [ff00 0101 0100]: got id=%#x, want ff00 Duplex", id)
++	}
++	if decProfileForKDF(0xff00) != tls13dec.Duplex || kdfForProfile(tls13dec.Duplex) != 0xff00 {
++		t.Error("Duplex does not round-trip its Private Use identifier")
++	}
 +	// A XOF KDF is selected in the client's preference order.
 +	if p, id := selectScheduleProfile([]uint16{0x0101, 0x0100}); p != tls13dec.SHAKE256 || id != 0x0101 {
 +		t.Errorf("offer [0101 0100]: got id=%#x, want 0101 SHAKE256", id)
@@ -4534,6 +5989,15 @@ index 0000000..e7b4114
 +	if kdfForProfile(tls13dec.TurboSHAKE256) != 0x0100 || kdfForProfile(tls13dec.SHAKE256) != 0x0101 {
 +		t.Error("kdfForProfile disagrees with the code points")
 +	}
++}
++
++func TestUnregisteredScheduleProfile(t *testing.T) {
++	defer func() {
++		if recover() == nil {
++			t.Fatal("unregistered profile inherited a TLS KDF Identifier")
++		}
++	}()
++	kdfForProfile(new(tls13dec.Profile))
 +}
 +
 +// TestScheduleProfileExtensionRoundTrip checks that the schedule_profile
@@ -4590,10 +6054,9 @@ index 0000000..e7b4114
 +	}
 +}
 diff --git a/src/crypto/tls/ticket.go b/src/crypto/tls/ticket.go
-index 11f7efd..5a0ff63 100644
 --- a/src/crypto/tls/ticket.go
 +++ b/src/crypto/tls/ticket.go
-@@ -21,7 +21,7 @@ import (
+@@ -21,7 +21,7 @@
  type SessionState struct {
  	// Encoded as a SessionState (in the language of RFC 8446, Section 3).
  	//
@@ -4602,24 +6065,24 @@ index 11f7efd..5a0ff63 100644
  	//
  	//   opaque Certificate<1..2^24-1>;
  	//
-@@ -54,6 +54,7 @@ type SessionState struct {
+@@ -54,6 +54,7 @@
  	//               };
  	//           };
  	//       };
-+	//       /* XOF types append uint16 schedule_profile. */
++	//       /* dec types append uint16 schedule_profile. */
  	//   } SessionState;
  	//
  	// The format can be extended backwards-compatibly by adding new fields at
-@@ -93,6 +94,8 @@ type SessionState struct {
+@@ -93,6 +94,8 @@
  	verifiedChains   [][]*x509.Certificate
  	alpnProtocol     string // only set if EarlyData is true
  
-+	scheduleProfile uint16 // zero for RFC 8446; otherwise the PSK's XOF KDF
++	scheduleProfile uint16 // zero for RFC 8446; otherwise the PSK's dec KDF
 +
  	// Client-side TLS 1.3-only fields.
  	useBy  uint64 // seconds since UNIX epoch
  	ageAdd uint32
-@@ -111,11 +114,15 @@ type SessionState struct {
+@@ -111,11 +114,15 @@
  func (s *SessionState) Bytes() ([]byte, error) {
  	var b cryptobyte.Builder
  	b.AddUint16(s.version)
@@ -4628,9 +6091,10 @@ index 11f7efd..5a0ff63 100644
 -		b.AddUint8(2) // client
 -	} else {
 -		b.AddUint8(1) // server
+-	}
 +		typ = 2
- 	}
-+	// Distinct types prevent older readers from using an XOF PSK as HKDF.
++	}
++	// Distinct types prevent older readers from using a dec PSK as HKDF.
 +	if s.scheduleProfile != 0 {
 +		typ += 2
 +	}
@@ -4638,7 +6102,7 @@ index 11f7efd..5a0ff63 100644
  	b.AddUint16(s.cipherSuite)
  	addUint64(&b, s.createdAt)
  	b.AddUint8LengthPrefixed(func(b *cryptobyte.Builder) {
-@@ -172,6 +179,9 @@ func (s *SessionState) Bytes() ([]byte, error) {
+@@ -172,6 +179,9 @@
  	} else {
  		b.AddUint16(uint16(s.curveID))
  	}
@@ -4648,7 +6112,7 @@ index 11f7efd..5a0ff63 100644
  	return b.Bytes()
  }
  
-@@ -210,9 +220,9 @@ func ParseSessionState(data []byte) (*SessionState, error) {
+@@ -210,9 +220,9 @@
  		ss.Extra = append(ss.Extra, e)
  	}
  	switch typ {
@@ -4660,7 +6124,7 @@ index 11f7efd..5a0ff63 100644
  		ss.isClient = true
  	default:
  		return nil, errors.New("tls: unknown session encoding")
-@@ -290,6 +300,11 @@ func ParseSessionState(data []byte) (*SessionState, error) {
+@@ -290,6 +300,11 @@
  			return nil, errors.New("tls: invalid session encoding")
  		}
  	}
@@ -4672,7 +6136,7 @@ index 11f7efd..5a0ff63 100644
  	return ss, nil
  }
  
-@@ -299,6 +314,7 @@ func (c *Conn) sessionState() *SessionState {
+@@ -299,6 +314,7 @@
  	return &SessionState{
  		version:          c.vers,
  		cipherSuite:      c.cipherSuite,
@@ -4703,10 +6167,9 @@ index 8632239..971d064 100644
  	if !reflect.DeepEqual(&c1, c2) {
 diff --git a/src/crypto/tls/xof_interop_test.go b/src/crypto/tls/xof_interop_test.go
 new file mode 100644
-index 0000000..cc03784
 --- /dev/null
 +++ b/src/crypto/tls/xof_interop_test.go
-@@ -0,0 +1,346 @@
+@@ -0,0 +1,354 @@
 +// Copyright 2026 The Go Authors. All rights reserved.
 +// Use of this source code is governed by a BSD-style
 +// license that can be found in the LICENSE file.
@@ -4746,16 +6209,24 @@ index 0000000..cc03784
 +	binary := xofInteropExecutable(t, "XOF_INTEROP_RUST_SERVER")
 +	for _, id := range []uint16{scheduleTLS13TurboSHAKE256, scheduleTLS13SHAKE256} {
 +		t.Run(fmt.Sprintf("%04x", id), func(t *testing.T) {
-+			port := xofInteropFreePort(t)
-+			peer := xofInteropStart(t, binary, port)
-+			peer.line(t, "deck-server: listening ")
-+			c := xofInteropClient(t, port, id, true)
-+			if err := c.Handshake(); err != nil {
-+				t.Fatal(err)
++			run := func(t *testing.T, offer []uint16) {
++				port := xofInteropFreePort(t)
++				peer := xofInteropStart(t, binary, port)
++				peer.line(t, "deck-server: listening ")
++				c := xofInteropClient(t, port, id, true)
++				c.config.scheduleProfiles = offer
++				if err := c.Handshake(); err != nil {
++					t.Fatal(err)
++				}
++				xofInteropCheckState(t, c, id)
++				xofInteropEcho(t, c)
++				xofInteropCheckKDF(t, peer, id)
 +			}
-+			xofInteropCheckState(t, c, id)
-+			xofInteropEcho(t, c)
-+			xofInteropCheckKDF(t, peer, id)
++			run(t, []uint16{id})
++			t.Run("duplex-first", func(t *testing.T) {
++				// altkdf-rs must skip the unsupported Private Use identifier.
++				run(t, []uint16{scheduleTLS13Duplex, id})
++			})
 +		})
 +	}
 +}

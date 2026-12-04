@@ -6,23 +6,77 @@ package main
 
 import (
 	"encoding/hex"
+	"encoding/json"
+	"flag"
 	"fmt"
+	"os"
 )
 
-// main emits the Test Vectors appendix values for both profiles, in the
-// "name: hex" form tools/vectors_check.py compares. The stated inputs,
-// including the Exported Authenticator handshake messages, are all
-// reproducible from the draft text alone.
+// main emits both XOF profiles followed by the non-normative duplex
+// profile. --duplex-trace PATH additionally writes the public vector and
+// count-workload permutation traces as JSON.
 //
 // Run: go run . (from tools/go)
 func main() {
+	flags := flag.NewFlagSet("vectors", flag.ExitOnError)
+	tracePath := flags.String("duplex-trace", "", "write duplex call traces as JSON")
+	flags.Parse(os.Args[1:])
 	for _, p := range []*Profile{SHAKE256, TURBOSHAKE256} {
 		fmt.Printf("\n================ %s ================\n", p.Name)
 		emitVectors(p)
 	}
+	trace := emitDuplexVectors()
+	if *tracePath != "" {
+		data, err := json.MarshalIndent(duplexTraceFile{
+			Format: "tls-xof-duplex-trace-1", CountWorkloads: duplexCountWorkloads(), VectorWorkload: trace,
+		}, "", "  ")
+		if err != nil {
+			panic(err)
+		}
+		if err := os.WriteFile(*tracePath, append(data, '\n'), 0600); err != nil {
+			panic(err)
+		}
+	}
+}
+
+// These adapters share the schedule and stated inputs without changing
+// either engine's API or selecting the XOF's internal residue diagnostics
+// for the duplex profile.
+type vectorEngine[E any] interface {
+	Absorb(string, []byte)
+	Clone() E
+	Ratchet() E
+	RatchetN([]Output) (E, [][]byte)
+	Derive(string, []byte, ...int) []byte
+	Final(string, []byte, ...int) []byte
+	DeriveN([]Output, []byte) [][]byte
+	FinalN([]Output, []byte) [][]byte
+	Destroy()
+}
+
+type vectorProfile[E vectorEngine[E]] struct {
+	Init           func() E
+	InitDTLS       func() E
+	FromSecret     func([]byte) E
+	FromSecretDTLS func([]byte) E
+	TranscriptHash func([]byte) []byte
+	MAC            func([]byte, []byte, int) []byte
+	TargetKDF      uint16
+	sequence       func(E) []byte
+	residue        func(E) []byte
 }
 
 func emitVectors(p *Profile) {
+	emitVectorSchedule(vectorProfile[*Deck]{
+		Init: p.Init, InitDTLS: p.InitDTLS,
+		FromSecret: p.FromSecret, FromSecretDTLS: p.FromSecretDTLS,
+		TranscriptHash: p.TranscriptHash, MAC: p.MAC, TargetKDF: p.TargetKDF,
+		sequence: func(d *Deck) []byte { return d.seq },
+		residue:  func(d *Deck) []byte { return d.seq[len(d.seq)-SecretLen:] },
+	})
+}
+
+func emitVectorSchedule[E vectorEngine[E]](p vectorProfile[E]) {
 	out := func(name string, v []byte) {
 		fmt.Printf("%-34s %s\n", name+":", hex.EncodeToString(v))
 	}
@@ -62,10 +116,10 @@ func emitVectors(p *Profile) {
 	// ---- early stage ---------------------------------------------------
 	section("Early stage")
 	e := p.Init()
-	out("Init() sequence", e.seq)
-	n := len(e.seq)
+	out("Init() sequence", p.sequence(e))
+	n := len(p.sequence(e))
 	e.Absorb("psk_", psk)
-	out("Absorb(E,\"psk_\",PSK) contributed", e.seq[n:])
+	out("Absorb(E,\"psk_\",PSK) contributed", p.sequence(e)[n:])
 
 	e0 := e.Clone()
 	h, binder := e.RatchetN([]Output{{"rbk", SecretLen}})
@@ -78,9 +132,9 @@ func emitVectors(p *Profile) {
 
 	// The absent-PSK variant, whose absorbed bytes the draft pins.
 	noPSKEarly := p.Init()
-	m := len(noPSKEarly.seq)
+	m := len(p.sequence(noPSKEarly))
 	noPSKEarly.Absorb("psk_", []byte(""))
-	out("Absorb(E,\"psk_\",\"\") contributed", noPSKEarly.seq[m:])
+	out("Absorb(E,\"psk_\",\"\") contributed", p.sequence(noPSKEarly)[m:])
 
 	// ---- PSK binder ----------------------------------------------------
 	section("PSK binder")
@@ -105,7 +159,9 @@ func emitVectors(p *Profile) {
 	section("Handshake stage")
 	// Appendix diagnostics inspect the seed already inside the successor;
 	// Ratchet's interface never returns a residue to the schedule.
-	out("residue E->H", h.seq[len(h.seq)-SecretLen:])
+	if p.residue != nil {
+		out("residue E->H", p.residue(h))
+	}
 	h.Absorb("shs_", ss)
 	hs := h.DeriveN([]Output{{"cht", SecretLen}, {"sht", SecretLen}}, thSH)
 	cHsTraffic, sHsTraffic := hs[0], hs[1]
@@ -128,7 +184,9 @@ func emitVectors(p *Profile) {
 	// ---- application stage ---------------------------------------------
 	section("Application stage")
 	tt := h.Ratchet()
-	out("residue H->T", tt.seq[len(tt.seq)-SecretLen:])
+	if p.residue != nil {
+		out("residue H->T", p.residue(tt))
+	}
 	app := tt.DeriveN([]Output{{"cat", SecretLen}, {"sat", SecretLen}, {"exs", SecretLen}}, thSF)
 	cApTraffic, sApTraffic, exporterSecret := app[0], app[1], app[2]
 	resumptionSecret := tt.Derive("rss", thCF)
@@ -211,7 +269,7 @@ func emitVectors(p *Profile) {
 	// ---- DTLS 1.3 ------------------------------------------------------
 	section("DTLS 1.3 (schedule_label \"dtls13\")")
 	de := p.InitDTLS()
-	out("Init() sequence (DTLS)", de.seq)
+	out("Init() sequence (DTLS)", p.sequence(de))
 	de.Absorb("psk_", psk)
 	dh, _ := de.RatchetN([]Output{{"rbk", SecretLen}})
 	dh.Absorb("shs_", ss)
@@ -237,14 +295,18 @@ func emitVectors(p *Profile) {
 	importedFK := p.FromSecret(importedBundle[0]).Final("fin", nil, SecretLen)
 	out("finished_key (imported binder)", importedFK)
 	out("imported binder verify_data", p.MAC(importedFK, thCH0, FLen))
-	out("residue E->H (imported)", importedH.seq[len(importedH.seq)-SecretLen:])
+	if p.residue != nil {
+		out("residue E->H (imported)", p.residue(importedH))
+	}
 	importedH.Absorb("shs_", ss)
 	importedHS := importedH.DeriveN([]Output{{"cht", SecretLen}, {"sht", SecretLen}}, thSH)
 	out("c_hs_traffic (imported)", importedHS[0])
 	out("s_hs_traffic (imported)", importedHS[1])
 	importedH.Destroy()
 	noPSKH := noPSKEarly.Ratchet()
-	out("residue E->H (no PSK)", noPSKH.seq[len(noPSKH.seq)-SecretLen:])
+	if p.residue != nil {
+		out("residue E->H (no PSK)", p.residue(noPSKH))
+	}
 	noPSKH.Absorb("shs_", ss)
 	noPSKHS := noPSKH.DeriveN([]Output{{"cht", SecretLen}, {"sht", SecretLen}}, thSH)
 	out("c_hs_traffic (no PSK)", noPSKHS[0])
