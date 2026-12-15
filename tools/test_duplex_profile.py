@@ -23,7 +23,7 @@ Interface the two generators provide:
   A count workload's invocations follow the rows of the Invocation Count table, in order: binder Ratchet (label
   "rbk"), Final "fin", binder MAC (TH_CH0), FinalN on E0 (TH_CH), early Final "key", DeriveN on H (TH_SH), client
   hs FinalN, server hs FinalN, server Finished MAC (TH_PRE_SF), client Finished MAC (TH_SF), Ratchet(H), DeriveN
-  on T (TH_SF), Derive "rss" (TH_CF), client ap FinalN, server ap FinalN; the TH_* values are the vector block's.
+  on T (TH_SF), Final "rss" (TH_CF), client ap FinalN, server ap FinalN; the TH_* values are the vector block's.
   The workload without 0-RTT takes no Clone; the one without a PSK has no binder rows. Engines are numbered in
   creation order from 0 within each workload (Init, Clone, a Ratchet's new engine, and each fresh engine of a
   retained-secret derivation or MAC take the next number). Ratchets are numbered from 0 in call order, including

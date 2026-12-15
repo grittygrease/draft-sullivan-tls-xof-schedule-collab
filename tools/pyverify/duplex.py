@@ -44,7 +44,7 @@ E_RATCHET = 6               # a Ratchet's absorb-only and closing calls
 E_RELEASE = 9               # a Ratchet's release call
 
 TRACE_FORMAT = "tls-xof-duplex-trace-1"
-VALID_TAGS = (b"psk_", b"shs_", b"seed", b"th__", b"ctx_")
+VALID_TAGS = (b"psk_", b"shs_", b"th__", b"ctx_")
 
 
 def cat(d, p):
@@ -156,7 +156,7 @@ def cut(stream, sizes):
 class DuplexEngine:
     """One dec engine on the keyless overwrite duplex.
 
-    Fields: the 25-lane state, the pending framed input, the output offset, the secret flag, plus the
+    Fields: the 25-lane state, the pending framed input, the secret flag, plus the
     framing context the XOF instantiation also keeps (ctag and schedule_label). Init and Absorb only extend the
     pending input; Derive, DeriveN, Final, FinalN and Ratchet run calls.
     """
@@ -167,7 +167,6 @@ class DuplexEngine:
         if seed is not None:
             self.pending += frame(b"seed") + frame(seed)
         self.secret = seed is not None              # a secret Init seed
-        self.offset = 0                             # output offset; no octets are kept between calls
         self.schedule_label = sl
         self.ctag = b"th__" if seed is None else b"ctx_"
         self.ended = False
@@ -185,7 +184,6 @@ class DuplexEngine:
         other.lanes = list(self.lanes)
         other.pending = self.pending
         other.secret = self.secret
-        other.offset = self.offset
         other.schedule_label = self.schedule_label
         other.ctag = self.ctag
         other.ended = False
@@ -221,7 +219,6 @@ class DuplexEngine:
             self._record("counter", ratchet, t, RHO, take, c)
             stream += state_bytes(c)[:take]
             n += 1
-        self.offset = len(stream)
         self.pending = b""
         return stream
 
@@ -236,12 +233,14 @@ class DuplexEngine:
         if tag not in VALID_TAGS:
             raise ValueError("invalid Absorb tag")
         self.pending += frame(tag) + frame(value)
-        if (tag == b"psk_" and value) or tag in (b"shs_", b"seed"):
+        if (tag == b"psk_" and value) or tag == b"shs_":
             self.secret = True
         return self
 
     def derive(self, label, context=None, l=SECRET_LEN, _e=E_DERIVE, _op="derive"):
         self._live()
+        if label not in REGISTERED_LABELS:
+            raise ValueError("invalid output label")
         _check_length(l)
         x = self.pending + self._context(context) + single_tail(label, l)
         return self._call(x, _e, _op, l)
@@ -268,6 +267,8 @@ class DuplexEngine:
         self._live()
         specs = None if descriptors is None else tuple(descriptors)
         sizes = None if specs is None else _check_descriptors(specs, 1)
+        if specs is not None and any(label == b"drv" for label, _ in specs):
+            raise ValueError("Ratchet output label drv is reserved")
         if not self.secret:
             if specs is not None:
                 # Rule R gives no case for outputs from an engine without a secret (the appendix: every
@@ -390,7 +391,7 @@ def count_workload(name, th):
     mac(c_fk, th_sf, FLEN, trace)                                       # client Finished
     t = h.ratchet()
     c_ap, s_ap, _ = t.derive_n([(b"cat", SECRET_LEN), (b"sat", SECRET_LEN), (b"exs", SECRET_LEN)], th_sf)
-    t.derive(b"rss", th_cf)
+    t.final(b"rss", th_cf)
     for secret in (c_ap, s_ap):
         init(secret, trace=trace).final_n([(b"upd", 64), (b"key", 28)])
     return trace
@@ -408,10 +409,11 @@ def emit_duplex(th, out=None, trace=None):
     return emit_vector_schedule(DuplexProfile(th, trace), out)
 
 
-def duplex_trace(th):
+def duplex_trace(th, vector=None):
     """The --duplex-trace JSON document."""
-    vector = Trace()
-    emit_duplex(th, None, vector)
+    if vector is None:
+        vector = Trace()
+        emit_duplex(th, None, vector)
     return {"format": TRACE_FORMAT,
             "count_workloads": {name: count_workload(name, th).to_json() for name in COUNT_WORKLOADS},
             "vector_workload": vector.to_json()}

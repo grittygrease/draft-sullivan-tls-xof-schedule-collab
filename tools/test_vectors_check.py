@@ -126,9 +126,21 @@ class DraftVectorTests(unittest.TestCase):
                     ("DUPLEX", "TH_CH"): "1234",
                 })
 
-    def test_duplex_inline_values_after_anchor(self):
-        text = ("## Test Vectors {#duplex-vectors}\n\nTH_CH: abcd\n"
-                "\n# Next appendix\nTH_CH: 1234\n")
+    def test_duplex_values_only_inside_fences(self):
+        text = ("## Test Vectors {#duplex-vectors}\n\nNote target_kdf: 0100\n"
+                "~~~~\nTH_CH: abcd\n~~~~\nTH_CH: 1234\n"
+                "~~~~\ntarget_kdf:\n  0100\n~~~~\nNote target_kdf: 0100\n"
+                "\n# Next appendix\n~~~~\nTH_CH: 5678\n~~~~\n")
+        self.assertEqual(vectors_check.from_draft(text), {
+            ("DUPLEX", "TH_CH"): "abcd", ("DUPLEX", "target_kdf"): "0100",
+        })
+
+    def test_duplex_unfenced_values_are_ignored(self):
+        text = "## Test Vectors {#duplex-vectors}\n\nNote target_kdf: 0100\n"
+        self.assertEqual(vectors_check.from_draft(text), {})
+
+    def test_duplex_inline_values_inside_fence(self):
+        text = "## Test Vectors {#duplex-vectors}\n~~~~\nTH_CH: abcd\n~~~~\n"
         self.assertEqual(vectors_check.from_draft(text), {("DUPLEX", "TH_CH"): "abcd"})
 
     def test_duplicate_duplex_value_is_rejected(self):

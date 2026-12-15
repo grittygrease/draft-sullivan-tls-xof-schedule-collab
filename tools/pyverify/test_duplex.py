@@ -38,7 +38,7 @@ def secret_engine(trace=None, psk=b"k" * 64):
 
 
 def snapshot(d):
-    return (list(d.lanes), d.pending, d.secret, d.offset, d.ended, d.ctag)
+    return (list(d.lanes), d.pending, d.secret, d.ended, d.ctag)
 
 
 def run_x(x, e, full_lanes=None):
@@ -308,12 +308,12 @@ def test_holds_a_secret():
     assert ops(trace) == ["absorb_only", "closing"]
 
 
-def test_clone_copies_state_pending_offset_and_flag():
+def test_clone_copies_state_pending_and_flag():
     d = secret_engine()
     d.derive_n([(b"cat", 64), (b"sat", 64), (b"exs", 64)])
     d.absorb(b"th__", b"t")
     c = d.clone()
-    assert snapshot(c) == snapshot(d) and c is not d and c.offset == 192
+    assert snapshot(c) == snapshot(d) and c is not d
     assert c.final(b"fin") == d.final(b"fin")
 
 

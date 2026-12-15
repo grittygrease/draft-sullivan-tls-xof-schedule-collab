@@ -1426,7 +1426,7 @@ T = Ratchet(H)
     DeriveN(T, [("cat", SecretLen),
                 ("sat", SecretLen),
                 ("exs", SecretLen)], TH_SF)
-resumption_secret = Derive(T, "rss", TH_CF)
+resumption_secret = Final(T, "rss", TH_CF)
 # T destroyed
 ~~~~
 
@@ -1976,9 +1976,9 @@ under-specified, not inheriting.
 IANA is requested to create a registry named "TLS XOF Key Schedule
 Labels" in the "Transport Layer Security (TLS) Parameters" registry
 group.  Each entry names one output of Derive or Final, or one
-descriptor of DeriveN, FinalN, or a Ratchet ({{expand-op}}).  A DeriveN
-or FinalN call has no registered label of its own.  Its outputs each
-carry their registered label.  A label is exactly 3 octets of ASCII
+descriptor of DeriveN, FinalN, or a Ratchet ({{dec-interface}}).  A
+DeriveN or FinalN call has no registered label of its own.  Its outputs
+each carry their registered label.  A label is exactly 3 octets of ASCII
 ({{labels}}), and no two entries have the same label.  The 4-octet tags
 and schedule_label of this document are not labels and are not
 registered.  In particular, "outs" is a fixed terminal marker, not a
@@ -2434,7 +2434,7 @@ and the figure labels the dec engine side generically.
          +-> "s ap traffic"  TH_SF        +-> s_ap_traffic
          |   = s_ap_traffic               +-> exporter_secret
          +-> "exp master"  TH_SF          |
-         |   = exporter_secret            | Derive(T, "rss", TH_CF)
+         |   = exporter_secret            | Final(T, "rss", TH_CF)
          +-> "res master"  TH_CF          +-> resumption_secret
          |   = resumption_secret          |
 ~~~
@@ -2495,7 +2495,7 @@ over the same messages.
 | client_application_traffic_secret_0 | 1 (DeriveN) | 1 (Derive-Secret) |
 | server_application_traffic_secret_0 | 0 (shared) | 1 (Derive-Secret) |
 | exporter_secret | 0 (shared) | 1 (Derive-Secret) |
-| resumption_secret | 1 (Derive) | 1 (Derive-Secret) |
+| resumption_secret | 1 (Final) | 1 (Derive-Secret) |
 | client ap traffic key + iv (gen 0) | 1 (FinalN) | 2 (Expand-Label) |
 | server ap traffic key + iv (gen 0) | 1 (FinalN) | 2 (Expand-Label) |
 | Total | 15 | 30 |
@@ -3420,14 +3420,18 @@ its qualifications.
 {{duplex-count-table}} counts the Keccak-p\[1600,12\] calls of this
 instantiation, with every Derive and Final on the duplex.  The workloads
 use a 64-octet PSK when present and a 32-octet shared secret, or two for
-the hybrid.
+the hybrid.  The TLS13_TURBOSHAKE256 column counts an implementation
+that absorbs each engine's input once for all the calls made from it
+({{permutation-method}}).  In the hybrid row, H has absorbed 160 octets,
+more than one 136-octet block.  That row's count is therefore one below
+the sum of the standalone costs.
 
 | Handshake | Duplex | TLS13_TURBOSHAKE256 |
 |---|---|---|
 | PSK and 0-RTT ({{invocation-count}}) | 23 | 23 |
 | PSK without 0-RTT | 20 | 20 |
 | No PSK | 15 | 17 |
-| Hybrid with a PSK and 0-RTT | 23 | 25 |
+| Hybrid with a PSK and 0-RTT | 23 | 24 |
 {: #duplex-count-table title="Keccak-p[1600,12] Calls per Handshake"}
 
 Continuing the state saves the XOF instantiation's plain Ratchet calls
@@ -3437,8 +3441,8 @@ the same in both.  The Ratchet calls add one permutation at the binder
 Ratchet, whose release call is the first of its two, and two at the
 handshake Ratchet.  For these workloads, the duplex instantiation
 therefore costs the same as the XOF instantiation with a PSK and a
-single shared secret.  In them, without a PSK or with a hybrid key
-exchange, it saves two permutations.
+single shared secret.  In them, it saves two permutations without a PSK
+and one with a hybrid key exchange.
 
 The other cost is FlightDeck's keyless form, which {{DMV26}} describes
 only in its closing paragraph.
@@ -3456,7 +3460,7 @@ ImportedIdentity keeps TLS13_TURBOSHAKE256's target_kdf, 0x0100.
 
 A duplex Derive continues its engine, so values derived on one engine
 depend on the order of its calls.  The vectors make each stage engine's
-calls in the order of the key schedule listing ({{dec-schedule}}), and
+calls in the order of the key schedule listing ({{key-schedule}}), and
 take a value that shares an engine with another call from a Clone.
 
 ~~~~
@@ -3564,8 +3568,8 @@ exporter_secret:
   1490be6dcd7cf9991c4eec4de979325c915d3500f02aef6da1878b281037522a
   e27febf094b5efeb7c27afc3e8fc802b0552d66e10bbdf4e46e342c91b0f6556
 resumption_secret:
-  a5f816bfb0cc2e7687ab33bea7ca5f6ea99c22b11db1908ac8ccdacfbd4f6aaa
-  b4a8762f802c426f96856c6fcaa0cd2e5eebbd6ff7302f559cdde4d130dd0024
+  1deca33fd19070fcd6657cca31d6adb548d66b47334c4f05b12a57d290aaee7f
+  7830235d9aab35639e9fe5193049282354c383aff5f6c0685844f6eb5a914498
 
 # Record keys (Nk=16, Nn=12 of TLS_AES_128_GCM)
 key_block:
@@ -3599,11 +3603,11 @@ server_app_traffic_secret_2 (lookahead):
 
 # Resumption
 resumption_psk (nonce):
-  e4491e0ccad480acde03533f1997dfc1cfcf56506fd28ce862e0326d55d05934
-  4019fffccde61e9e9f0aaba11f885c4cac8d64a6e710ad4ea9d29ee2c2bd2275
+  a05a037f4927c782638b9ca77dd15c0d6693cc1af168ed064e489a5a7a07c028
+  c84708765aded97470ce03212e601fe7dd3fa3cb07dc5af65f4b7309fb52958d
 resumption_psk (empty nonce):
-  c86fc1a69d2317a010135f00f720774116f764cc3cb3f1c78910ebc683aa6873
-  7bc1cf1a0d84b3f5de21d95755a8d590fc4eafb5c9dd95ceb4afc628f1b6f40b
+  367ddca3fc29fdeec0c55dd6f4f9c0413ba90332d2d45f97396d444f08ff9f8e
+  af991c1718fc746bf6ea9bfb1ccc32757d4921950eb3752f3dbe42b0227cf14f
 
 # Exporters
 exporter_label_secret:

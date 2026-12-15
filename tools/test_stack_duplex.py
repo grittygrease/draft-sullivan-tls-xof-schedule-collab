@@ -26,6 +26,7 @@ import json
 import pathlib
 import re
 import subprocess
+import tempfile
 
 import pytest
 
@@ -114,11 +115,12 @@ def test_patch_applies_to_pristine_go():
     built()
     tarballs = sorted(STACK.glob("**/go1.26.4.src.tar.gz"))
     assert tarballs, "pristine Go 1.26.4 source archive not found under .stack"
-    tmp = STACK / "tmp-pristine"
-    run(["rm", "-rf", str(tmp)])
-    tmp.mkdir(parents=True)
-    assert run(["tar", "-xzf", str(tarballs[0]), "-C", str(tmp)]).returncode == 0
-    r = run(["patch", "--dry-run", "--batch", "-p1", "-i", str(ROOT / "tools/stack/go1.26.4-xof.patch")],
-            cwd=tmp / "go")
-    run(["rm", "-rf", str(tmp)])
-    assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-1000:]
+    scratch = STACK / "tmp"
+    scratch.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=scratch, prefix="pristine-") as tmp:
+        assert run(["tar", "-xzf", str(tarballs[0]), "-C", tmp]).returncode == 0
+        pristine = pathlib.Path(tmp) / "go"
+        assert run(["git", "init", "-q"], cwd=pristine).returncode == 0
+        r = run(["git", "apply", "--check", str(ROOT / "tools/stack/go1.26.4-xof.patch")],
+                cwd=pristine)
+        assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-1000:]

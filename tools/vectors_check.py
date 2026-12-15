@@ -67,8 +67,7 @@ def from_draft(text):
                 prof = "DUPLEX"
             elif re.match(r"#{1,6} ", line):
                 prof = None
-            if prof != "DUPLEX":
-                continue
+            continue
         if prof is None or not line.strip() or line.startswith("#"):
             continue
         # The duplex appendix uses the generators' inline "name: hex"
@@ -79,8 +78,6 @@ def from_draft(text):
             if (prof, name) in out:
                 raise ValueError(f"duplicate appendix vector: {prof} {name}")
             out[(prof, name)] = m.group(2)
-            continue
-        if not fenced:
             continue
         if line.startswith("  "):
             out[(prof, name)] += line.strip()

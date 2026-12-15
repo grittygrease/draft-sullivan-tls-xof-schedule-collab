@@ -1,5 +1,5 @@
 diff --git a/src/crypto/tls/common.go b/src/crypto/tls/common.go
-index f6926f1..0c21e65 100644
+index f6926f1a..0c21e658 100644
 --- a/src/crypto/tls/common.go
 +++ b/src/crypto/tls/common.go
 @@ -129,6 +129,10 @@ const (
@@ -41,9 +41,10 @@ index f6926f1..0c21e65 100644
  		autoSessionTicketKeys:               c.autoSessionTicketKeys,
  	}
 diff --git a/src/crypto/tls/conn.go b/src/crypto/tls/conn.go
+index cfadec68..4bf76faf 100644
 --- a/src/crypto/tls/conn.go
 +++ b/src/crypto/tls/conn.go
-@@ -11,6 +11,7 @@
+@@ -11,6 +11,7 @@ import (
  	"context"
  	"crypto/cipher"
  	"crypto/subtle"
@@ -51,21 +52,21 @@ diff --git a/src/crypto/tls/conn.go b/src/crypto/tls/conn.go
  	"crypto/x509"
  	"errors"
  	"fmt"
-@@ -70,6 +71,13 @@
-	// or sending NewSessionTicket messages.
-	resumptionSecret []byte
-	echAccepted      bool
-+
+@@ -71,6 +72,13 @@ type Conn struct {
+ 	resumptionSecret []byte
+ 	echAccepted      bool
+ 
 +	// kdf selects the dec KDF of draft-sullivan-tls-xof-schedule for record
 +	// keys and key updates, or nil for the RFC 8446 HKDF schedule.
 +	kdf *tls13dec.Profile
 +
 +	// scheduleOwner retires all dec stages created during the handshake.
 +	scheduleOwner tls13ScheduleOwner
-
-	// ticketKeys is the set of active session ticket keys for this
-	// connection. The first one is used to encrypt new tickets and
-@@ -182,6 +187,8 @@
++
+ 	// ticketKeys is the set of active session ticket keys for this
+ 	// connection. The first one is used to encrypt new tickets and
+ 	// all are tried to decrypt tickets.
+@@ -182,6 +190,8 @@ type halfConn struct {
  
  	level         QUICEncryptionLevel // current QUIC encryption level
  	trafficSecret []byte              // current TLS 1.3 traffic secret
@@ -74,7 +75,7 @@ diff --git a/src/crypto/tls/conn.go b/src/crypto/tls/conn.go
  }
  
  type permanentError struct {
-@@ -227,10 +234,9 @@
+@@ -227,10 +237,9 @@ func (hc *halfConn) changeCipherSpec() error {
  // setTrafficSecret sets the traffic secret for the given encryption level. setTrafficSecret
  // should not be called directly, but rather through the Conn setWriteTrafficSecret and
  // setReadTrafficSecret wrapper methods.
@@ -86,26 +87,24 @@ diff --git a/src/crypto/tls/conn.go b/src/crypto/tls/conn.go
  	hc.cipher = suite.aead(key, iv)
  	clear(hc.seq[:])
  }
-@@ -1358,12 +1364,12 @@
+@@ -1358,12 +1367,12 @@ func (c *Conn) handleKeyUpdate(keyUpdate *keyUpdateMsg) error {
  			return nil
  		}
  
 -		newSecret := cipherSuite.nextTrafficSecret(c.out.trafficSecret)
 -		c.setWriteTrafficSecret(cipherSuite, QUICEncryptionLevelInitial, newSecret)
--	}
--
--	newSecret := cipherSuite.nextTrafficSecret(c.in.trafficSecret)
--	if err := c.setReadTrafficSecret(cipherSuite, QUICEncryptionLevelInitial, newSecret, keyUpdate.updateRequested); err != nil {
 +		newSecret := c.out.nextTrafficSecret
 +		c.setWriteTrafficSecret(cipherSuite, QUICEncryptionLevelApplication, newSecret)
-+	}
-+
+ 	}
+ 
+-	newSecret := cipherSuite.nextTrafficSecret(c.in.trafficSecret)
+-	if err := c.setReadTrafficSecret(cipherSuite, QUICEncryptionLevelInitial, newSecret, keyUpdate.updateRequested); err != nil {
 +	newSecret := c.in.nextTrafficSecret
 +	if err := c.setReadTrafficSecret(cipherSuite, QUICEncryptionLevelApplication, newSecret, keyUpdate.updateRequested); err != nil {
  		return err
  	}
  
-@@ -1695,7 +1701,9 @@
+@@ -1695,7 +1704,9 @@ func (c *Conn) setReadTrafficSecret(suite *cipherSuiteTLS13, level QUICEncryptio
  		}
  		return errors.New("tls: handshake buffer not empty before setting read traffic secret")
  	}
@@ -116,18 +115,160 @@ diff --git a/src/crypto/tls/conn.go b/src/crypto/tls/conn.go
  	return nil
  }
  
-@@ -1703,5 +1711,7 @@
+@@ -1703,5 +1714,7 @@ func (c *Conn) setReadTrafficSecret(suite *cipherSuiteTLS13, level QUICEncryptio
  // being called at the same time as setReadTrafficSecret, the caller must ensure the call
  // to setWriteTrafficSecret happens first so any alerts are sent at the write level.
  func (c *Conn) setWriteTrafficSecret(suite *cipherSuiteTLS13, level QUICEncryptionLevel, secret []byte) {
 -	c.out.setTrafficSecret(suite, level, secret)
--}
 +	next, key, iv := newTLS13Schedule(suite, c.kdf).trafficKey(secret, level)
 +	c.out.nextTrafficSecret = next
 +	c.out.setTrafficSecret(suite, level, secret, key, iv)
+ }
+diff --git a/src/crypto/tls/dec_early_branch_test.go b/src/crypto/tls/dec_early_branch_test.go
+new file mode 100644
+index 00000000..97400553
+--- /dev/null
++++ b/src/crypto/tls/dec_early_branch_test.go
+@@ -0,0 +1,136 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package tls
++
++import (
++	"bytes"
++	"context"
++	"crypto/tls/internal/tls13dec"
++	"errors"
++	"fmt"
++	"io"
++	"reflect"
++	"testing"
++)
++
++func hasEarlyBranch(d *decSchedule) bool {
++	return d.early != nil && !reflect.ValueOf(d.early).Elem().FieldByName("e0").IsNil()
++}
++
++func TestDecNoEarlyBranchWithoutEarlyData(t *testing.T) {
++	for _, p := range []*tls13dec.Profile{tls13dec.SHAKE256, tls13dec.TurboSHAKE256, tls13dec.Duplex} {
++		t.Run(fmt.Sprintf("%04x", kdfForProfile(p)), func(t *testing.T) {
++			d := newTLS13Schedule(cipherSuiteTLS13ByID(TLS_AES_128_GCM_SHA256), p).(*decSchedule)
++			defer d.destroy()
++			d.setPSK(bytes.Repeat([]byte{42}, tls13dec.SecretSize), false)
++			if hasEarlyBranch(d) {
++				t.Fatal("E0 exists when 0-RTT is not possible")
++			}
++			d.resumptionBinder(d.newTranscript())
++			d.deriveHandshake(nil, d.newTranscript())
++		})
++	}
++}
++
++func TestDecServerHelloDoesNotCreateEarlyBranch(t *testing.T) {
++	for _, p := range []*tls13dec.Profile{tls13dec.SHAKE256, tls13dec.TurboSHAKE256, tls13dec.Duplex} {
++		t.Run(fmt.Sprintf("%04x", kdfForProfile(p)), func(t *testing.T) {
++			c := Client(nil, &Config{})
++			c.vers, c.kdf = VersionTLS13, p
++			defer c.scheduleOwner.Close()
++			suite := cipherSuiteTLS13ByID(TLS_AES_128_GCM_SHA256)
++			psk := bytes.Repeat([]byte{42}, tls13dec.SecretSize)
++			early := c.scheduleOwner.newSchedule(suite, p).(*decSchedule)
++			early.setPSK(psk, true)
++			early.clientEarlyTrafficSecret(early.newTranscript())
++			master := c.scheduleOwner.newSchedule(suite, p).(*decSchedule)
++			hs := &clientHandshakeStateTLS13{
++				c: c, suite: suite, earlySecret: early, masterSecret: master,
++				hello: &clientHelloMsg{
++					earlyData: true, keyShares: []keyShare{{group: X25519}},
++					pskIdentities: []pskIdentity{{label: []byte("ticket")}},
++				},
++				serverHello: &serverHelloMsg{
++					serverShare: keyShare{group: X25519}, selectedIdentityPresent: true,
++				},
++				session: &SessionState{cipherSuite: suite.id, scheduleProfile: kdfForProfile(p), secret: psk},
++			}
++			if err := hs.processServerHello(); err != nil {
++				t.Fatal(err)
++			}
++			if !hs.usingPSK || !c.didResume {
++				t.Fatal("ServerHello did not accept the PSK")
++			}
++			if hasEarlyBranch(master) || hasEarlyBranch(early) {
++				t.Fatal("E0 exists after ServerHello")
++			}
++			master.deriveHandshake([][]byte{{1}}, master.newTranscript())
++		})
++	}
++}
++
++func TestDecHRRRetiresEarlyBranchBeforeRead(t *testing.T) {
++	for _, p := range []*tls13dec.Profile{tls13dec.SHAKE256, tls13dec.TurboSHAKE256, tls13dec.Duplex} {
++		for _, client := range []bool{false, true} {
++			t.Run(fmt.Sprintf("%04x/client=%v", kdfForProfile(p), client), func(t *testing.T) {
++				conn := &scheduleOwnerReadConn{}
++				config := &Config{InsecureSkipVerify: true, CurvePreferences: []CurveID{X25519}}
++				c := Client(conn, config)
++				c.vers, c.kdf = VersionTLS13, p
++				defer c.scheduleOwner.Close()
++				hello, keys, _, err := c.makeClientHello()
++				if err != nil {
++					t.Fatal(err)
++				}
++				hello.scheduleProfiles = []uint16{kdfForProfile(p)}
++				hello.pskIdentities = []pskIdentity{{label: []byte("ticket")}}
++				hello.pskBinders = [][]byte{make([]byte, tls13dec.MACSize)}
++				suite := cipherSuiteTLS13ByID(TLS_AES_128_GCM_SHA256)
++				psk := bytes.Repeat([]byte{42}, tls13dec.SecretSize)
++				early := c.scheduleOwner.newSchedule(suite, p).(*decSchedule)
++				early.setPSK(psk, true)
++				binder := early.resumptionBinder(early.newTranscript())
++				if !hasEarlyBranch(early) {
++					t.Fatal("test requires a pending E0")
++				}
++				read := false
++				conn.beforeRead = func() {
++					read = true
++					if hasEarlyBranch(early) {
++						t.Error("HRR retained E0 until the next network read")
++					}
++					if !bytes.Equal(binder, early.resumptionBinder(early.newTranscript())) {
++						t.Error("retiring E0 changed the binder")
++					}
++				}
++				serverHello := &serverHelloMsg{
++					vers: VersionTLS12, supportedVersion: VersionTLS13,
++					cipherSuite: suite.id, random: helloRetryRequestRandom,
++					sessionId: hello.sessionId, cookie: []byte("cookie"),
++					scheduleProfile: kdfForProfile(p), scheduleProfileSelected: true,
++				}
++				if client {
++					hs := &clientHandshakeStateTLS13{
++						c: c, ctx: context.Background(), hello: hello, keyShareKeys: keys,
++						earlySecret: early, masterSecret: early, suite: suite,
++						transcript: early.newTranscript(), serverHello: serverHello,
++						session: &SessionState{cipherSuite: suite.id, scheduleProfile: kdfForProfile(p), secret: psk},
++					}
++					err = hs.processHelloRetryRequest()
++				} else {
++					c.isClient = false
++					hs := &serverHandshakeStateTLS13{
++						c: c, clientHello: hello, hello: serverHello, suite: suite,
++						handshakeSecret: early, transcript: early.newTranscript(),
++					}
++					_, err = hs.doHelloRetryRequest(X25519)
++				}
++				if !errors.Is(err, io.EOF) || !read {
++					t.Fatalf("HRR error = %v, reached read = %v", err, read)
++				}
++			})
++		}
++	}
 +}
 diff --git a/src/crypto/tls/dec_evidence_test.go b/src/crypto/tls/dec_evidence_test.go
 new file mode 100644
+index 00000000..f8b02347
 --- /dev/null
 +++ b/src/crypto/tls/dec_evidence_test.go
 @@ -0,0 +1,390 @@
@@ -523,6 +664,7 @@ new file mode 100644
 +}
 diff --git a/src/crypto/tls/dec_handshake_test.go b/src/crypto/tls/dec_handshake_test.go
 new file mode 100644
+index 00000000..cdd8033d
 --- /dev/null
 +++ b/src/crypto/tls/dec_handshake_test.go
 @@ -0,0 +1,141 @@
@@ -669,6 +811,7 @@ new file mode 100644
 +}
 diff --git a/src/crypto/tls/dec_negotiation_test.go b/src/crypto/tls/dec_negotiation_test.go
 new file mode 100644
+index 00000000..d24579f6
 --- /dev/null
 +++ b/src/crypto/tls/dec_negotiation_test.go
 @@ -0,0 +1,128 @@
@@ -801,6 +944,7 @@ new file mode 100644
 +	}
 +}
 diff --git a/src/crypto/tls/handshake_client.go b/src/crypto/tls/handshake_client.go
+index 7d4bd5bc..d9a956c6 100644
 --- a/src/crypto/tls/handshake_client.go
 +++ b/src/crypto/tls/handshake_client.go
 @@ -11,7 +11,6 @@ import (
@@ -819,24 +963,24 @@ diff --git a/src/crypto/tls/handshake_client.go b/src/crypto/tls/handshake_clien
  	}
  
  	// The version at the beginning of the ClientHello was capped at TLS 1.2
-@@ -219,6 +219,7 @@
+@@ -219,6 +219,7 @@ type echClientContext struct {
  }
-
+ 
  func (c *Conn) clientHandshake(ctx context.Context) (err error) {
 +	defer c.scheduleOwner.beginHandshake()()
-	if c.config == nil {
-		c.config = defaultConfig()
-	}
-@@ -233,7 +233,7 @@
-		return err
-	}
-
+ 	if c.config == nil {
+ 		c.config = defaultConfig()
+ 	}
+@@ -233,7 +234,7 @@ func (c *Conn) clientHandshake(ctx context.Context) (err error) {
+ 		return err
+ 	}
+ 
 -	session, earlySecret, binderKey, err := c.loadSession(hello)
 +	session, earlySecret, err := c.loadSession(hello)
-	if err != nil {
-		return err
-	}
-@@ -284,7 +284,7 @@ func (c *Conn) clientHandshake(ctx context.Context) (err error) {
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -284,7 +285,7 @@ func (c *Conn) clientHandshake(ctx context.Context) (err error) {
  
  	if hello.earlyData {
  		suite := cipherSuiteTLS13ByID(session.cipherSuite)
@@ -845,7 +989,7 @@ diff --git a/src/crypto/tls/handshake_client.go b/src/crypto/tls/handshake_clien
  		transcriptHello := hello
  		if ech != nil {
  			transcriptHello = ech.innerHello
-@@ -292,7 +292,7 @@ func (c *Conn) clientHandshake(ctx context.Context) (err error) {
+@@ -292,7 +293,7 @@ func (c *Conn) clientHandshake(ctx context.Context) (err error) {
  		if err := transcriptMsg(transcriptHello, transcript); err != nil {
  			return err
  		}
@@ -854,7 +998,7 @@ diff --git a/src/crypto/tls/handshake_client.go b/src/crypto/tls/handshake_clien
  		c.quicSetWriteSecret(QUICEncryptionLevelEarly, suite.id, earlyTrafficSecret)
  	}
  
-@@ -333,7 +333,6 @@ func (c *Conn) clientHandshake(ctx context.Context) (err error) {
+@@ -333,7 +334,6 @@ func (c *Conn) clientHandshake(ctx context.Context) (err error) {
  			keyShareKeys: keyShareKeys,
  			session:      session,
  			earlySecret:  earlySecret,
@@ -862,7 +1006,7 @@ diff --git a/src/crypto/tls/handshake_client.go b/src/crypto/tls/handshake_clien
  			echContext:   ech,
  		}
  		return hs.handshake()
-@@ -350,9 +349,9 @@ func (c *Conn) clientHandshake(ctx context.Context) (err error) {
+@@ -350,9 +350,9 @@ func (c *Conn) clientHandshake(ctx context.Context) (err error) {
  }
  
  func (c *Conn) loadSession(hello *clientHelloMsg) (
@@ -874,7 +1018,7 @@ diff --git a/src/crypto/tls/handshake_client.go b/src/crypto/tls/handshake_clien
  	}
  
  	echInner := bytes.Equal(hello.encryptedClientHello, []byte{1})
-@@ -371,17 +370,17 @@ func (c *Conn) loadSession(hello *clientHelloMsg) (
+@@ -371,17 +371,17 @@ func (c *Conn) loadSession(hello *clientHelloMsg) (
  	// renegotiation is primarily used to allow a client to send a client
  	// certificate, which would be skipped if session resumption occurred.
  	if c.handshakes != 0 {
@@ -895,7 +1039,7 @@ diff --git a/src/crypto/tls/handshake_client.go b/src/crypto/tls/handshake_clien
  	}
  	session = cs.session
  
-@@ -394,23 +393,23 @@ func (c *Conn) loadSession(hello *clientHelloMsg) (
+@@ -394,23 +394,23 @@ func (c *Conn) loadSession(hello *clientHelloMsg) (
  		}
  	}
  	if !versOk {
@@ -923,7 +1067,7 @@ diff --git a/src/crypto/tls/handshake_client.go b/src/crypto/tls/handshake_clien
  		}
  		opts := x509.VerifyOptions{
  			CurrentTime: c.config.time(),
-@@ -420,7 +419,7 @@ func (c *Conn) loadSession(hello *clientHelloMsg) (
+@@ -420,7 +420,7 @@ func (c *Conn) loadSession(hello *clientHelloMsg) (
  		if !anyValidVerifiedChain(session.verifiedChains, opts) {
  			// No valid chains, delete the entry.
  			c.config.ClientSessionCache.Put(cacheKey, nil)
@@ -932,7 +1076,7 @@ diff --git a/src/crypto/tls/handshake_client.go b/src/crypto/tls/handshake_clien
  		}
  	}
  
-@@ -428,12 +427,12 @@ func (c *Conn) loadSession(hello *clientHelloMsg) (
+@@ -428,12 +428,12 @@ func (c *Conn) loadSession(hello *clientHelloMsg) (
  		// In TLS 1.2 the cipher suite must match the resumed session. Ensure we
  		// are still offering it.
  		if mutualCipherSuite(hello.cipherSuites, session.cipherSuite) == nil {
@@ -947,52 +1091,59 @@ diff --git a/src/crypto/tls/handshake_client.go b/src/crypto/tls/handshake_clien
  		}
  
  		hello.sessionTicket = session.ticket
-@@ -443,26 +442,32 @@
-	// Check that the session ticket is not expired.
-	if c.config.time().After(time.Unix(int64(session.useBy), 0)) {
-		c.config.ClientSessionCache.Put(cacheKey, nil)
+@@ -443,26 +443,31 @@ func (c *Conn) loadSession(hello *clientHelloMsg) (
+ 	// Check that the session ticket is not expired.
+ 	if c.config.time().After(time.Unix(int64(session.useBy), 0)) {
+ 		c.config.ClientSessionCache.Put(cacheKey, nil)
 -		return nil, nil, nil, nil
 +		return nil, nil, nil
-	}
-
-	// In TLS 1.3 the KDF hash must match the resumed session. Ensure we
-	// offer at least one cipher suite with that hash.
-	cipherSuite := cipherSuiteTLS13ByID(session.cipherSuite)
-	if cipherSuite == nil {
+ 	}
+ 
+ 	// In TLS 1.3 the KDF hash must match the resumed session. Ensure we
+ 	// offer at least one cipher suite with that hash.
+ 	cipherSuite := cipherSuiteTLS13ByID(session.cipherSuite)
+ 	if cipherSuite == nil {
 -		return nil, nil, nil, nil
 +		return nil, nil, nil
-	}
-	cipherSuiteOk := false
-	for _, offeredID := range hello.cipherSuites {
-		offeredSuite := cipherSuiteTLS13ByID(offeredID)
+ 	}
+ 	cipherSuiteOk := false
+ 	for _, offeredID := range hello.cipherSuites {
+ 		offeredSuite := cipherSuiteTLS13ByID(offeredID)
 -		if offeredSuite != nil && offeredSuite.hash == cipherSuite.hash {
 +		if offeredSuite != nil && (session.scheduleProfile != 0 || offeredSuite.hash == cipherSuite.hash) {
-			cipherSuiteOk = true
-			break
-		}
-	}
-	if !cipherSuiteOk {
+ 			cipherSuiteOk = true
+ 			break
+ 		}
+ 	}
+ 	if !cipherSuiteOk {
 -		return nil, nil, nil, nil
--	}
 +		return nil, nil, nil
-+	}
+ 	}
 +	if session.scheduleProfile != 0 &&
 +		(decProfileForKDF(session.scheduleProfile) == nil || !slices.Contains(hello.scheduleProfiles, session.scheduleProfile)) {
 +		return nil, nil, nil
 +	}
 +	earlySecret = c.scheduleOwner.newSchedule(cipherSuite, decProfileForKDF(session.scheduleProfile))
-+	earlySecret.setPSK(session.secret)
-
-	if c.quic != nil {
-		if c.quic.enableSessionEvents {
-@@ -488,14 +493,12 @@
-		obfuscatedTicketAge: uint32(ticketAge/time.Millisecond) + session.ageAdd,
-	}
-	hello.pskIdentities = []pskIdentity{identity}
+ 
+ 	if c.quic != nil {
+ 		if c.quic.enableSessionEvents {
+@@ -481,6 +486,8 @@ func (c *Conn) loadSession(hello *clientHelloMsg) (
+ 		}
+ 	}
+ 
++	earlySecret.setPSK(session.secret, hello.earlyData)
++
+ 	// Set the pre_shared_key extension. See RFC 8446, Section 4.2.11.1.
+ 	ticketAge := c.config.time().Sub(time.Unix(int64(session.createdAt), 0))
+ 	identity := pskIdentity{
+@@ -488,14 +495,12 @@ func (c *Conn) loadSession(hello *clientHelloMsg) (
+ 		obfuscatedTicketAge: uint32(ticketAge/time.Millisecond) + session.ageAdd,
+ 	}
+ 	hello.pskIdentities = []pskIdentity{identity}
 -	hello.pskBinders = [][]byte{make([]byte, cipherSuite.hash.Size())}
 +	hello.pskBinders = [][]byte{make([]byte, earlySecret.secretLen())}
-
-	// Compute the PSK binders. See RFC 8446, Section 4.2.11.2.
+ 
+ 	// Compute the PSK binders. See RFC 8446, Section 4.2.11.2.
 -	earlySecret = tls13.NewEarlySecret(cipherSuite.hash.New, session.secret)
 -	binderKey = earlySecret.ResumptionBinderKey()
 -	transcript := cipherSuite.hash.New()
@@ -1001,10 +1152,10 @@ diff --git a/src/crypto/tls/handshake_client.go b/src/crypto/tls/handshake_clien
 +	transcript := earlySecret.newTranscript()
 +	if err := computeAndUpdatePSK(hello, transcript, earlySecret.resumptionBinder); err != nil {
 +		return nil, nil, err
-	}
-
-	return
-@@ -1309,12 +1312,12 @@ func hostnameInSNI(name string) string {
+ 	}
+ 
+ 	return
+@@ -1309,12 +1314,12 @@ func hostnameInSNI(name string) string {
  	return name
  }
  
@@ -1020,6 +1171,7 @@ diff --git a/src/crypto/tls/handshake_client.go b/src/crypto/tls/handshake_clien
  	return m.updateBinders(pskBinders)
  }
 diff --git a/src/crypto/tls/handshake_client_tls13.go b/src/crypto/tls/handshake_client_tls13.go
+index 65177767..0effcaf3 100644
 --- a/src/crypto/tls/handshake_client_tls13.go
 +++ b/src/crypto/tls/handshake_client_tls13.go
 @@ -8,9 +8,7 @@ import (
@@ -1032,38 +1184,38 @@ diff --git a/src/crypto/tls/handshake_client_tls13.go b/src/crypto/tls/handshake
  	"crypto/rsa"
  	"crypto/subtle"
  	"errors"
-@@ -27,23 +25,23 @@
-	keyShareKeys *keySharePrivateKeys
-
-	session     *SessionState
+@@ -27,23 +25,23 @@ type clientHandshakeStateTLS13 struct {
+ 	keyShareKeys *keySharePrivateKeys
+ 
+ 	session     *SessionState
 -	earlySecret *tls13.EarlySecret
 -	binderKey   []byte
 +	earlySecret tls13Schedule
-
-	certReq       *certificateRequestMsgTLS13
-	usingPSK      bool
-	sentDummyCCS  bool
-	suite         *cipherSuiteTLS13
-	transcript    hash.Hash
+ 
+ 	certReq       *certificateRequestMsgTLS13
+ 	usingPSK      bool
+ 	sentDummyCCS  bool
+ 	suite         *cipherSuiteTLS13
+ 	transcript    hash.Hash
 -	masterSecret  *tls13.MasterSecret
 +	masterSecret  tls13Schedule
-	trafficSecret []byte // client_application_traffic_secret_0
-
-	echContext *echClientContext
+ 	trafficSecret []byte // client_application_traffic_secret_0
+ 
+ 	echContext *echClientContext
  }
-
+ 
  // handshake requires hs.c, hs.hello, hs.serverHello, hs.keyShareKeys, and,
 -// optionally, hs.session, hs.earlySecret and hs.binderKey to be set.
 +// optionally, hs.session and hs.earlySecret to be set.
  func (hs *clientHandshakeStateTLS13) handshake() error {
 +	defer hs.c.scheduleOwner.beginHandshake(hs.earlySecret, hs.masterSecret)()
-	c := hs.c
-
-	// The server must not select TLS 1.3 in a renegotiation. See RFC 8446,
-@@ -62,14 +59,20 @@
-		return err
-	}
-
+ 	c := hs.c
+ 
+ 	// The server must not select TLS 1.3 in a renegotiation. See RFC 8446,
+@@ -62,14 +60,20 @@ func (hs *clientHandshakeStateTLS13) handshake() error {
+ 		return err
+ 	}
+ 
 -	hs.transcript = hs.suite.hash.New()
 +	// Select the key schedule from ServerHello or HelloRetryRequest before
 +	// hashing the transcript or deriving handshake keys.
@@ -1072,18 +1224,18 @@ diff --git a/src/crypto/tls/handshake_client_tls13.go b/src/crypto/tls/handshake
 +	c.kdf = kdf
 +
 +	hs.transcript = hs.masterSecret.newTranscript()
-
-	if err := transcriptMsg(hs.hello, hs.transcript); err != nil {
-		return err
-	}
-
-	if hs.echContext != nil {
+ 
+ 	if err := transcriptMsg(hs.hello, hs.transcript); err != nil {
+ 		return err
+ 	}
+ 
+ 	if hs.echContext != nil {
 -		hs.echContext.innerTranscript = hs.suite.hash.New()
 +		hs.echContext.innerTranscript = hs.masterSecret.newTranscript()
-		if err := transcriptMsg(hs.echContext.innerHello, hs.echContext.innerTranscript); err != nil {
-			return err
-		}
-@@ -89,13 +92,7 @@ func (hs *clientHandshakeStateTLS13) handshake() error {
+ 		if err := transcriptMsg(hs.echContext.innerHello, hs.echContext.innerTranscript); err != nil {
+ 			return err
+ 		}
+@@ -89,13 +93,7 @@ func (hs *clientHandshakeStateTLS13) handshake() error {
  		confTranscript.Write(hs.serverHello.original[:30])
  		confTranscript.Write(make([]byte, 8))
  		confTranscript.Write(hs.serverHello.original[38:])
@@ -1098,7 +1250,7 @@ diff --git a/src/crypto/tls/handshake_client_tls13.go b/src/crypto/tls/handshake
  		if subtle.ConstantTimeCompare(acceptConfirmation, hs.serverHello.random[len(hs.serverHello.random)-8:]) == 1 {
  			hs.hello = hs.echContext.innerHello
  			c.serverName = c.config.ServerName
-@@ -116,6 +113,10 @@ func (hs *clientHandshakeStateTLS13) handshake() error {
+@@ -116,6 +114,10 @@ func (hs *clientHandshakeStateTLS13) handshake() error {
  		}
  	}
  
@@ -1109,7 +1261,7 @@ diff --git a/src/crypto/tls/handshake_client_tls13.go b/src/crypto/tls/handshake
  	if err := transcriptMsg(hs.serverHello, hs.transcript); err != nil {
  		return err
  	}
-@@ -209,12 +210,48 @@ func (hs *clientHandshakeStateTLS13) checkServerHelloOrHRR() error {
+@@ -209,12 +211,48 @@ func (hs *clientHandshakeStateTLS13) checkServerHelloOrHRR() error {
  		c.sendAlert(alertIllegalParameter)
  		return errors.New("tls: server chose an unconfigured cipher suite")
  	}
@@ -1158,7 +1310,17 @@ diff --git a/src/crypto/tls/handshake_client_tls13.go b/src/crypto/tls/handshake
  // sendDummyChangeCipherSpec sends a ChangeCipherSpec record for compatibility
  // with middleboxes that didn't implement TLS correctly. See RFC 8446, Appendix D.4.
  func (hs *clientHandshakeStateTLS13) sendDummyChangeCipherSpec() error {
-@@ -264,13 +301,7 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
+@@ -233,6 +271,9 @@ func (hs *clientHandshakeStateTLS13) sendDummyChangeCipherSpec() error {
+ // resends hs.hello, and reads the new ServerHello into hs.serverHello.
+ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
+ 	c := hs.c
++	if hs.earlySecret != nil {
++		hs.earlySecret.destroyEarlyData()
++	}
+ 
+ 	// The first ClientHello gets double-hashed into the transcript upon a
+ 	// HelloRetryRequest. (The idea is that the server might offload transcript
+@@ -264,13 +305,7 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
  			copy(hrrHello, hs.serverHello.original)
  			hrrHello = bytes.Replace(hrrHello, hs.serverHello.encryptedClientHello, make([]byte, 8), 1)
  			confTranscript.Write(hrrHello)
@@ -1173,7 +1335,7 @@ diff --git a/src/crypto/tls/handshake_client_tls13.go b/src/crypto/tls/handshake
  			if subtle.ConstantTimeCompare(acceptConfirmation, hs.serverHello.encryptedClientHello) == 1 {
  				hello = hs.echContext.innerHello
  				c.serverName = c.config.ServerName
-@@ -288,6 +319,10 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
+@@ -288,6 +323,10 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
  		return errors.New("tls: unexpected encrypted client hello extension in serverHello")
  	}
  
@@ -1184,7 +1346,7 @@ diff --git a/src/crypto/tls/handshake_client_tls13.go b/src/crypto/tls/handshake
  	// The only HelloRetryRequest extensions we support are key_share and
  	// cookie, and clients must abort the handshake if the HRR would not result
  	// in any change in the ClientHello.
-@@ -338,19 +373,19 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
+@@ -338,19 +377,19 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
  		if pskSuite == nil {
  			return c.sendAlert(alertInternalError)
  		}
@@ -1207,15 +1369,15 @@ diff --git a/src/crypto/tls/handshake_client_tls13.go b/src/crypto/tls/handshake
  				return err
  			}
  		} else {
-@@ -409,6 +445,7 @@
+@@ -409,6 +448,7 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
  }
-
+ 
  func (hs *clientHandshakeStateTLS13) processServerHello() error {
 +	defer hs.c.scheduleOwner.finishStep(hs.earlySecret, hs.masterSecret)()
-	c := hs.c
-
-	if bytes.Equal(hs.serverHello.random, helloRetryRequestRandom) {
-@@ -453,12 +488,14 @@ func (hs *clientHandshakeStateTLS13) processServerHello() error {
+ 	c := hs.c
+ 
+ 	if bytes.Equal(hs.serverHello.random, helloRetryRequestRandom) {
+@@ -453,12 +493,15 @@ func (hs *clientHandshakeStateTLS13) processServerHello() error {
  	if pskSuite == nil {
  		return c.sendAlert(alertInternalError)
  	}
@@ -1226,12 +1388,13 @@ diff --git a/src/crypto/tls/handshake_client_tls13.go b/src/crypto/tls/handshake
  	}
  
  	hs.usingPSK = true
-+	// Seed the negotiated schedule with the accepted PSK.
-+	hs.masterSecret.setPSK(hs.session.secret)
++	// Seed the negotiated schedule with the accepted PSK. Early traffic
++	// was derived from hs.earlySecret when sending the ClientHello.
++	hs.masterSecret.setPSK(hs.session.secret, false)
  	c.didResume = true
  	c.peerCertificates = hs.session.peerCertificates
  	c.verifiedChains = hs.session.verifiedChains
-@@ -482,16 +519,11 @@ func (hs *clientHandshakeStateTLS13) establishHandshakeKeys() error {
+@@ -482,16 +525,11 @@ func (hs *clientHandshakeStateTLS13) establishHandshakeKeys() error {
  	}
  	c.curveID = hs.serverHello.serverShare.group
  
@@ -1251,7 +1414,7 @@ diff --git a/src/crypto/tls/handshake_client_tls13.go b/src/crypto/tls/handshake
  	if err := c.setReadTrafficSecret(hs.suite, QUICEncryptionLevelHandshake, serverSecret, false); err != nil {
  		return err
  	}
-@@ -514,8 +546,6 @@ func (hs *clientHandshakeStateTLS13) establishHandshakeKeys() error {
+@@ -514,8 +552,6 @@ func (hs *clientHandshakeStateTLS13) establishHandshakeKeys() error {
  		return err
  	}
  
@@ -1260,7 +1423,7 @@ diff --git a/src/crypto/tls/handshake_client_tls13.go b/src/crypto/tls/handshake
  	return nil
  }
  
-@@ -697,7 +727,7 @@ func (hs *clientHandshakeStateTLS13) readServerFinished() error {
+@@ -697,7 +733,7 @@ func (hs *clientHandshakeStateTLS13) readServerFinished() error {
  		return unexpectedMessageError(finished, msg)
  	}
  
@@ -1269,7 +1432,7 @@ diff --git a/src/crypto/tls/handshake_client_tls13.go b/src/crypto/tls/handshake
  	if !hmac.Equal(expectedMAC, finished.verifyData) {
  		c.sendAlert(alertDecryptError)
  		return errors.New("tls: invalid server finished hash")
-@@ -709,8 +739,8 @@ func (hs *clientHandshakeStateTLS13) readServerFinished() error {
+@@ -709,8 +745,8 @@ func (hs *clientHandshakeStateTLS13) readServerFinished() error {
  
  	// Derive secrets that take context through the server Finished.
  
@@ -1280,7 +1443,7 @@ diff --git a/src/crypto/tls/handshake_client_tls13.go b/src/crypto/tls/handshake
  	if err := c.setReadTrafficSecret(hs.suite, QUICEncryptionLevelApplication, serverSecret, false); err != nil {
  		return err
  	}
-@@ -726,7 +756,7 @@ func (hs *clientHandshakeStateTLS13) readServerFinished() error {
+@@ -726,7 +762,7 @@ func (hs *clientHandshakeStateTLS13) readServerFinished() error {
  		return err
  	}
  
@@ -1289,20 +1452,20 @@ diff --git a/src/crypto/tls/handshake_client_tls13.go b/src/crypto/tls/handshake
  
  	return nil
  }
-@@ -806,10 +838,11 @@
+@@ -806,10 +842,11 @@ func (hs *clientHandshakeStateTLS13) sendClientCertificate() error {
  }
-
+ 
  func (hs *clientHandshakeStateTLS13) sendClientFinished() error {
 +	defer hs.c.scheduleOwner.finishStep(hs.masterSecret)()
-	c := hs.c
-
-	finished := &finishedMsg{
+ 	c := hs.c
+ 
+ 	finished := &finishedMsg{
 -		verifyData: hs.suite.finishedHash(c.out.trafficSecret, hs.transcript),
 +		verifyData: hs.masterSecret.finished(c.out.trafficSecret, hs.transcript),
-	}
-
-	if _, err := hs.c.writeHandshakeRecord(finished, hs.transcript); err != nil {
-@@ -819,7 +849,7 @@ func (hs *clientHandshakeStateTLS13) sendClientFinished() error {
+ 	}
+ 
+ 	if _, err := hs.c.writeHandshakeRecord(finished, hs.transcript); err != nil {
+@@ -819,7 +856,7 @@ func (hs *clientHandshakeStateTLS13) sendClientFinished() error {
  	c.setWriteTrafficSecret(hs.suite, QUICEncryptionLevelApplication, hs.trafficSecret)
  
  	if !c.config.SessionTicketsDisabled && c.config.ClientSessionCache != nil {
@@ -1311,7 +1474,7 @@ diff --git a/src/crypto/tls/handshake_client_tls13.go b/src/crypto/tls/handshake
  	}
  
  	if c.quic != nil {
-@@ -865,8 +895,7 @@ func (c *Conn) handleNewSessionTicket(msg *newSessionTicketMsgTLS13) error {
+@@ -865,8 +902,7 @@ func (c *Conn) handleNewSessionTicket(msg *newSessionTicketMsgTLS13) error {
  		return c.sendAlert(alertInternalError)
  	}
  
@@ -1322,7 +1485,7 @@ diff --git a/src/crypto/tls/handshake_client_tls13.go b/src/crypto/tls/handshake
  	session := c.sessionState()
  	session.secret = psk
 diff --git a/src/crypto/tls/handshake_messages.go b/src/crypto/tls/handshake_messages.go
-index aa0b7db..ff4690e 100644
+index aa0b7db7..ff4690ee 100644
 --- a/src/crypto/tls/handshake_messages.go
 +++ b/src/crypto/tls/handshake_messages.go
 @@ -89,6 +89,7 @@ type clientHelloMsg struct {
@@ -1424,6 +1587,7 @@ index aa0b7db..ff4690e 100644
  			// Ignore unknown extensions.
  			continue
 diff --git a/src/crypto/tls/handshake_server_tls13.go b/src/crypto/tls/handshake_server_tls13.go
+index b45d7cbc..cb5ad678 100644
 --- a/src/crypto/tls/handshake_server_tls13.go
 +++ b/src/crypto/tls/handshake_server_tls13.go
 @@ -8,10 +8,8 @@ import (
@@ -1450,18 +1614,18 @@ diff --git a/src/crypto/tls/handshake_server_tls13.go b/src/crypto/tls/handshake
  	trafficSecret   []byte // client_application_traffic_secret_0
  	transcript      hash.Hash
  	clientFinished  []byte
-@@ -65,6 +61,7 @@
-
+@@ -65,6 +61,7 @@ type serverHandshakeStateTLS13 struct {
+ 
  func (hs *serverHandshakeStateTLS13) handshake() error {
-	c := hs.c
+ 	c := hs.c
 +	defer c.scheduleOwner.Close()
-
-	// For an overview of the TLS 1.3 handshake, see RFC 8446, Section 2.
-	if err := hs.processClientHello(); err != nil {
-@@ -196,7 +193,17 @@
-	}
-	c.cipherSuite = hs.suite.id
-	hs.hello.cipherSuite = hs.suite.id
+ 
+ 	// For an overview of the TLS 1.3 handshake, see RFC 8446, Section 2.
+ 	if err := hs.processClientHello(); err != nil {
+@@ -196,7 +193,17 @@ func (hs *serverHandshakeStateTLS13) processClientHello() error {
+ 	}
+ 	c.cipherSuite = hs.suite.id
+ 	hs.hello.cipherSuite = hs.suite.id
 -	hs.transcript = hs.suite.hash.New()
 +
 +	// Select the KDF from the client's schedule_profile offer and send
@@ -1474,10 +1638,10 @@ diff --git a/src/crypto/tls/handshake_server_tls13.go b/src/crypto/tls/handshake
 +		hs.hello.scheduleProfileSelected = true
 +	}
 +	hs.transcript = hs.handshakeSecret.newTranscript()
-
-	// First, if a post-quantum key exchange is available, use one. See
-	// draft-ietf-tls-key-share-prediction-01, Section 4 for why this must be
-@@ -352,7 +358,8 @@ func (hs *serverHandshakeStateTLS13) checkForResumption() error {
+ 
+ 	// First, if a post-quantum key exchange is available, use one. See
+ 	// draft-ietf-tls-key-share-prediction-01, Section 4 for why this must be
+@@ -352,7 +359,8 @@ func (hs *serverHandshakeStateTLS13) checkForResumption() error {
  		}
  
  		pskSuite := cipherSuiteTLS13ByID(sessionState.cipherSuite)
@@ -1487,17 +1651,20 @@ diff --git a/src/crypto/tls/handshake_server_tls13.go b/src/crypto/tls/handshake
  			continue
  		}
  
-@@ -386,8 +393,7 @@ func (hs *serverHandshakeStateTLS13) checkForResumption() error {
+@@ -386,8 +394,10 @@ func (hs *serverHandshakeStateTLS13) checkForResumption() error {
  			}
  		}
  
 -		hs.earlySecret = tls13.NewEarlySecret(hs.suite.hash.New, sessionState.secret)
 -		binderKey := hs.earlySecret.ResumptionBinderKey()
-+		hs.handshakeSecret.setPSK(sessionState.secret)
++		hs.earlyData = c.quic != nil && hs.clientHello.earlyData && i == 0 &&
++			sessionState.EarlyData && sessionState.cipherSuite == hs.suite.id &&
++			sessionState.alpnProtocol == c.clientProtocol
++		hs.handshakeSecret.setPSK(sessionState.secret, hs.earlyData)
  		// Clone the transcript in case a HelloRetryRequest was recorded.
  		transcript := cloneHash(hs.transcript, hs.suite.hash)
  		if transcript == nil {
-@@ -400,7 +406,7 @@ func (hs *serverHandshakeStateTLS13) checkForResumption() error {
+@@ -400,22 +410,18 @@ func (hs *serverHandshakeStateTLS13) checkForResumption() error {
  			return err
  		}
  		transcript.Write(clientHelloBytes)
@@ -1506,11 +1673,15 @@ diff --git a/src/crypto/tls/handshake_server_tls13.go b/src/crypto/tls/handshake
  		if !hmac.Equal(hs.clientHello.pskBinders[i], pskBinder) {
  			c.sendAlert(alertDecryptError)
  			return errors.New("tls: invalid PSK binder")
-@@ -411,11 +417,11 @@ func (hs *serverHandshakeStateTLS13) checkForResumption() error {
- 			sessionState.alpnProtocol == c.clientProtocol {
- 			hs.earlyData = true
+ 		}
  
+-		if c.quic != nil && hs.clientHello.earlyData && i == 0 &&
+-			sessionState.EarlyData && sessionState.cipherSuite == hs.suite.id &&
+-			sessionState.alpnProtocol == c.clientProtocol {
+-			hs.earlyData = true
+-
 -			transcript := hs.suite.hash.New()
++		if hs.earlyData {
 +			transcript := hs.handshakeSecret.newTranscript()
  			if err := transcriptMsg(hs.clientHello, transcript); err != nil {
  				return err
@@ -1520,7 +1691,15 @@ diff --git a/src/crypto/tls/handshake_server_tls13.go b/src/crypto/tls/handshake
  			if err := c.quicSetReadSecret(QUICEncryptionLevelEarly, hs.suite.id, earlyTrafficSecret); err != nil {
  				return err
  			}
-@@ -549,6 +555,8 @@ func (hs *serverHandshakeStateTLS13) doHelloRetryRequest(selectedGroup CurveID)
+@@ -521,6 +527,7 @@ func (hs *serverHandshakeStateTLS13) sendDummyChangeCipherSpec() error {
+ 
+ func (hs *serverHandshakeStateTLS13) doHelloRetryRequest(selectedGroup CurveID) (*keyShare, error) {
+ 	c := hs.c
++	hs.handshakeSecret.destroyEarlyData()
+ 
+ 	// Make sure the client didn't send extra handshake messages alongside
+ 	// their initial client_hello. If they sent two client_hello messages,
+@@ -549,6 +556,8 @@ func (hs *serverHandshakeStateTLS13) doHelloRetryRequest(selectedGroup CurveID)
  		supportedVersion:  hs.hello.supportedVersion,
  		selectedGroup:     selectedGroup,
  	}
@@ -1529,7 +1708,7 @@ diff --git a/src/crypto/tls/handshake_server_tls13.go b/src/crypto/tls/handshake
  
  	if hs.echContext != nil {
  		// Compute the acceptance message.
-@@ -557,13 +565,7 @@ func (hs *serverHandshakeStateTLS13) doHelloRetryRequest(selectedGroup CurveID)
+@@ -557,13 +566,7 @@ func (hs *serverHandshakeStateTLS13) doHelloRetryRequest(selectedGroup CurveID)
  		if err := transcriptMsg(helloRetryRequest, confTranscript); err != nil {
  			return nil, err
  		}
@@ -1544,7 +1723,7 @@ diff --git a/src/crypto/tls/handshake_server_tls13.go b/src/crypto/tls/handshake
  		helloRetryRequest.encryptedClientHello = acceptConfirmation
  	}
  
-@@ -707,7 +709,8 @@ func illegalClientHelloChange(ch, ch1 *clientHelloMsg) bool {
+@@ -707,7 +710,8 @@ func illegalClientHelloChange(ch, ch1 *clientHelloMsg) bool {
  		!bytes.Equal(ch.secureRenegotiation, ch1.secureRenegotiation) ||
  		ch.scts != ch1.scts ||
  		!bytes.Equal(ch.cookie, ch1.cookie) ||
@@ -1554,7 +1733,7 @@ diff --git a/src/crypto/tls/handshake_server_tls13.go b/src/crypto/tls/handshake
  }
  
  func (hs *serverHandshakeStateTLS13) sendServerParameters() error {
-@@ -721,13 +724,7 @@ func (hs *serverHandshakeStateTLS13) sendServerParameters() error {
+@@ -721,13 +725,7 @@ func (hs *serverHandshakeStateTLS13) sendServerParameters() error {
  			return err
  		}
  		// compute the acceptance message
@@ -1569,7 +1748,7 @@ diff --git a/src/crypto/tls/handshake_server_tls13.go b/src/crypto/tls/handshake
  		copy(hs.hello.random[32-8:], acceptConfirmation)
  	}
  
-@@ -743,15 +740,11 @@ func (hs *serverHandshakeStateTLS13) sendServerParameters() error {
+@@ -743,15 +741,11 @@ func (hs *serverHandshakeStateTLS13) sendServerParameters() error {
  		return err
  	}
  
@@ -1588,7 +1767,7 @@ diff --git a/src/crypto/tls/handshake_server_tls13.go b/src/crypto/tls/handshake
  	if err := c.setReadTrafficSecret(hs.suite, QUICEncryptionLevelHandshake, clientSecret, false); err != nil {
  		return err
  	}
-@@ -891,7 +884,7 @@ func (hs *serverHandshakeStateTLS13) sendServerFinished() error {
+@@ -891,7 +885,7 @@ func (hs *serverHandshakeStateTLS13) sendServerFinished() error {
  	c := hs.c
  
  	finished := &finishedMsg{
@@ -1597,7 +1776,7 @@ diff --git a/src/crypto/tls/handshake_server_tls13.go b/src/crypto/tls/handshake
  	}
  
  	if _, err := hs.c.writeHandshakeRecord(finished, hs.transcript); err != nil {
-@@ -900,10 +893,8 @@ func (hs *serverHandshakeStateTLS13) sendServerFinished() error {
+@@ -900,10 +894,8 @@ func (hs *serverHandshakeStateTLS13) sendServerFinished() error {
  
  	// Derive secrets that take context through the server Finished.
  
@@ -1610,7 +1789,7 @@ diff --git a/src/crypto/tls/handshake_server_tls13.go b/src/crypto/tls/handshake
  	c.setWriteTrafficSecret(hs.suite, QUICEncryptionLevelApplication, serverSecret)
  
  	if c.quic != nil {
-@@ -921,7 +912,7 @@ func (hs *serverHandshakeStateTLS13) sendServerFinished() error {
+@@ -921,7 +913,7 @@ func (hs *serverHandshakeStateTLS13) sendServerFinished() error {
  		return err
  	}
  
@@ -1619,7 +1798,7 @@ diff --git a/src/crypto/tls/handshake_server_tls13.go b/src/crypto/tls/handshake
  
  	// If we did not request client certificates, at this point we can
  	// precompute the client finished and roll the transcript forward to send
-@@ -952,7 +943,7 @@ func (hs *serverHandshakeStateTLS13) shouldSendSessionTickets() bool {
+@@ -952,7 +944,7 @@ func (hs *serverHandshakeStateTLS13) shouldSendSessionTickets() bool {
  func (hs *serverHandshakeStateTLS13) sendSessionTickets() error {
  	c := hs.c
  
@@ -1628,7 +1807,7 @@ diff --git a/src/crypto/tls/handshake_server_tls13.go b/src/crypto/tls/handshake
  	finishedMsg := &finishedMsg{
  		verifyData: hs.clientFinished,
  	}
-@@ -960,7 +951,7 @@ func (hs *serverHandshakeStateTLS13) sendSessionTickets() error {
+@@ -960,7 +952,7 @@ func (hs *serverHandshakeStateTLS13) sendSessionTickets() error {
  		return err
  	}
  
@@ -1637,7 +1816,7 @@ diff --git a/src/crypto/tls/handshake_server_tls13.go b/src/crypto/tls/handshake
  
  	if !hs.shouldSendSessionTickets() {
  		return nil
-@@ -975,8 +966,7 @@ func (c *Conn) sendSessionTicket(earlyData bool, extra [][]byte) error {
+@@ -975,8 +967,7 @@ func (c *Conn) sendSessionTicket(earlyData bool, extra [][]byte) error {
  	}
  	// ticket_nonce, which must be unique per connection, is always left at
  	// zero because we only ever send one ticket per connection.
@@ -1649,6 +1828,7 @@ diff --git a/src/crypto/tls/handshake_server_tls13.go b/src/crypto/tls/handshake
  
 diff --git a/src/crypto/tls/internal/tls13dec/appendix_test.go b/src/crypto/tls/internal/tls13dec/appendix_test.go
 new file mode 100644
+index 00000000..e84e7e70
 --- /dev/null
 +++ b/src/crypto/tls/internal/tls13dec/appendix_test.go
 @@ -0,0 +1,225 @@
@@ -1697,11 +1877,11 @@ new file mode 100644
 +		out[name] = hash(input)
 +	}
 +	psk, shared := out[`TranscriptHash("psk")`], out[`TranscriptHash("asymmetric ...")`]
-+	e := NewEarlyStage(p, psk)
++	e := NewEarlyStage(p, psk, true)
 +	seq := engineSequence(e.e)
 +	out["Init() sequence"] = bytes.Clone(seq[:8])
 +	out[`Absorb(E,"psk_",PSK) contributed`] = bytes.Clone(seq[8:])
-+	empty := NewEarlyStage(p, nil)
++	empty := NewEarlyStage(p, nil, false)
 +	out[`Absorb(E,"psk_","") contributed`] = bytes.Clone(engineSequence(empty.e)[8:])
 +	empty.Destroy()
 +	out["c_e_traffic"] = e.ClientEarlyTrafficSecret(out["TH_CH"])
@@ -1717,7 +1897,7 @@ new file mode 100644
 +	if profile != Duplex {
 +		out["residue E->H"] = bytes.Clone(engineSequence(e.h)[16:80])
 +	}
-+	external := NewEarlyStage(p, psk)
++	external := NewEarlyStage(p, psk, false)
 +	binder(external, "ebk", "external binder", "external binder verify_data")
 +	external.Destroy()
 +	h := e.Handshake(shared, out["TH_SH"])
@@ -1768,14 +1948,14 @@ new file mode 100644
 +	id = append(id, u16(targetKDF)...)
 +	out["ImportedIdentity"] = id
 +	out["ipsk (ipk)"] = p.ImportPSK(out[`TranscriptHash("epsk")`], id)
-+	ie := NewEarlyStage(p, out["ipsk (ipk)"])
++	ie := NewEarlyStage(p, out["ipsk (ipk)"], false)
 +	binder(ie, "ibk", "imported binder", "imported binder verify_data")
 +	if profile != Duplex {
 +		out["residue E->H (imported)"] = bytes.Clone(engineSequence(ie.h)[16:80])
 +	}
 +	ih := ie.Handshake(shared, out["TH_SH"])
 +	out["c_hs_traffic (imported)"], out["s_hs_traffic (imported)"] = ih.ClientHandshakeTrafficSecret(), ih.ServerHandshakeTrafficSecret()
-+	ne := NewEarlyStage(p, nil)
++	ne := NewEarlyStage(p, nil, false)
 +	nh := ne.Handshake(shared, out["TH_SH"])
 +	if profile != Duplex {
 +		out["residue E->H (no PSK)"] = bytes.Clone(engineSequence(nh.h)[16:80])
@@ -1790,7 +1970,7 @@ new file mode 100644
 +	// The same engine supports the appendix's DTLS schedule label.
 +	dtls := *p
 +	dtls.scheduleLabel = "dtls13"
-+	de := NewEarlyStage(&dtls, psk)
++	de := NewEarlyStage(&dtls, psk, false)
 +	out["Init() sequence (DTLS)"] = bytes.Clone(engineSequence(de.e)[:8])
 +	dh := de.Handshake(shared, out["TH_SH"])
 +	out["c_hs_traffic (DTLS)"] = dh.ClientHandshakeTrafficSecret()
@@ -1823,7 +2003,7 @@ new file mode 100644
 +		if mode == "hybrid" {
 +			components = [][]byte{hash("hybrid component 1"), hash("hybrid component 2")}
 +		}
-+		h := NewEarlyStage(p, psk).HandshakeComponents(components, out["TH_SH"])
++		h := NewEarlyStage(p, psk, false).HandshakeComponents(components, out["TH_SH"])
 +		out["c_hs_traffic ("+mode+")"], out["s_hs_traffic ("+mode+")"] = h.ClientHandshakeTrafficSecret(), h.ServerHandshakeTrafficSecret()
 +		out["c_ap_traffic ("+mode+")"] = h.Application(out["TH_SF"]).ClientApplicationTrafficSecret()
 +	}
@@ -1879,6 +2059,7 @@ new file mode 100644
 +}
 diff --git a/src/crypto/tls/internal/tls13dec/dec.go b/src/crypto/tls/internal/tls13dec/dec.go
 new file mode 100644
+index 00000000..f215068a
 --- /dev/null
 +++ b/src/crypto/tls/internal/tls13dec/dec.go
 @@ -0,0 +1,333 @@
@@ -2217,6 +2398,7 @@ new file mode 100644
 +}
 diff --git a/src/crypto/tls/internal/tls13dec/derive_n_test.go b/src/crypto/tls/internal/tls13dec/derive_n_test.go
 new file mode 100644
+index 00000000..faca398a
 --- /dev/null
 +++ b/src/crypto/tls/internal/tls13dec/derive_n_test.go
 @@ -0,0 +1,56 @@
@@ -2278,9 +2460,10 @@ new file mode 100644
 +}
 diff --git a/src/crypto/tls/internal/tls13dec/duplex.go b/src/crypto/tls/internal/tls13dec/duplex.go
 new file mode 100644
+index 00000000..4b4dd99a
 --- /dev/null
 +++ b/src/crypto/tls/internal/tls13dec/duplex.go
-@@ -0,0 +1,210 @@
+@@ -0,0 +1,215 @@
 +// Copyright 2026 The Go Authors. All rights reserved.
 +// Use of this source code is governed by a BSD-style
 +// license that can be found in the LICENSE file.
@@ -2458,6 +2641,11 @@ new file mode 100644
 +// adds an absorb-only call before the final closing call.
 +func (d *duplexEngine) ratchet(outputs []output) (Engine, [][]byte) {
 +	d.requireLive()
++	for _, o := range outputs {
++		if o.label == "drv" {
++			panic("tls13dec: Ratchet output label drv is reserved")
++		}
++	}
 +	var input []byte
 +	total := 0
 +	if len(outputs) != 0 {
@@ -2493,6 +2681,7 @@ new file mode 100644
 +}
 diff --git a/src/crypto/tls/internal/tls13dec/duplex_test.go b/src/crypto/tls/internal/tls13dec/duplex_test.go
 new file mode 100644
+index 00000000..82211386
 --- /dev/null
 +++ b/src/crypto/tls/internal/tls13dec/duplex_test.go
 @@ -0,0 +1,329 @@
@@ -2573,7 +2762,7 @@ new file mode 100644
 +				psk = ptn(64)
 +			}
 +			th := ptn(64)
-+			e := NewEarlyStage(p, psk)
++			e := NewEarlyStage(p, psk, tc.early)
 +			if tc.psk {
 +				p.Finished(e.BinderKey(false), th)
 +			}
@@ -2743,7 +2932,7 @@ new file mode 100644
 +		t.Run(profileNames[p], func(t *testing.T) {
 +			psk, th := ptn(64), ptn(64)
 +			run := func(reverse, skip bool) [][]byte {
-+				e := NewEarlyStage(p, psk)
++				e := NewEarlyStage(p, psk, true)
 +				binder := e.BinderKey(false)
 +				if reverse {
 +					copy(e.BinderKey(false), ptn(64))
@@ -2827,6 +3016,7 @@ new file mode 100644
 +}
 diff --git a/src/crypto/tls/internal/tls13dec/engine_test.go b/src/crypto/tls/internal/tls13dec/engine_test.go
 new file mode 100644
+index 00000000..39e0450b
 --- /dev/null
 +++ b/src/crypto/tls/internal/tls13dec/engine_test.go
 @@ -0,0 +1,44 @@
@@ -2858,7 +3048,7 @@ new file mode 100644
 +		for _, profile := range []*Profile{TurboSHAKE256, SHAKE256, Duplex} {
 +			rec := &recorder{}
 +			p := shadowProfile(profile, rec)
-+			e := NewEarlyStage(p, ptn(64))
++			e := NewEarlyStage(p, ptn(64), true)
 +			binder := e.BinderKey(imported)
 +			if got := e.BinderKey(imported); !bytes.Equal(got, binder) {
 +				t.Fatalf("%s imported=%t: repeated binder changed", profileNames[profile], imported)
@@ -2876,6 +3066,7 @@ new file mode 100644
 +}
 diff --git a/src/crypto/tls/internal/tls13dec/erasure_test.go b/src/crypto/tls/internal/tls13dec/erasure_test.go
 new file mode 100644
+index 00000000..fe5ffc9a
 --- /dev/null
 +++ b/src/crypto/tls/internal/tls13dec/erasure_test.go
 @@ -0,0 +1,74 @@
@@ -2905,7 +3096,7 @@ new file mode 100644
 +		t.Run(profileNames[p], func(t *testing.T) {
 +			for _, phase := range []string{"psk", "binder", "early traffic", "handshake", "application"} {
 +				t.Run(phase, func(t *testing.T) {
-+					e := NewEarlyStage(p, ptn(64))
++					e := NewEarlyStage(p, ptn(64), true)
 +					engines := []Engine{e.e, e.e0}
 +					var secrets [][]byte
 +					if phase != "psk" {
@@ -2955,6 +3146,7 @@ new file mode 100644
 +}
 diff --git a/src/crypto/tls/internal/tls13dec/injectivity_test.go b/src/crypto/tls/internal/tls13dec/injectivity_test.go
 new file mode 100644
+index 00000000..79e5d073
 --- /dev/null
 +++ b/src/crypto/tls/internal/tls13dec/injectivity_test.go
 @@ -0,0 +1,259 @@
@@ -3080,11 +3272,11 @@ new file mode 100644
 +	pl := &pool{t: t, rec: rec, oneShot: oneShot}
 +	k := collapsed
 +	var e *EarlyStage
-+	pl.step("NewEarlyStage", nil, func() { e = NewEarlyStage(sp, k) })
++	pl.step("NewEarlyStage", nil, func() { e = NewEarlyStage(sp, k, true) })
 +	pl.step("ClientEarlyTrafficSecret", []string{"rbk", "cet+ees"}, func() { e.ClientEarlyTrafficSecret(k) })
 +	pl.step("EarlyExporterMasterSecret", nil, func() { e.EarlyExporterMasterSecret(k) })
 +	pl.step("ResumptionBinderKey", nil, func() { e.BinderKey(false) })
-+	pl.step("ImportedBinderKey", []string{"ibk"}, func() { NewEarlyStage(sp, k).BinderKey(true) })
++	pl.step("ImportedBinderKey", []string{"ibk"}, func() { NewEarlyStage(sp, k, false).BinderKey(true) })
 +	var h *HandshakeStage
 +	pl.step("Handshake", []string{"cht"}, func() { h = e.Handshake(k, k) })
 +	pl.step("ClientHandshakeTrafficSecret", nil, func() { h.ClientHandshakeTrafficSecret() })
@@ -3096,7 +3288,7 @@ new file mode 100644
 +	pl.step("ExporterMasterSecret", nil, func() { a.ExporterMasterSecret() })
 +	pl.step("ResumptionMasterSecret", []string{"rss"}, func() { a.ResumptionMasterSecret(k) })
 +	pl.step("PSKOnlyHandshake", []string{"rbk", "cht"}, func() {
-+		NewEarlyStage(sp, k).Handshake(nil, k).ClientHandshakeTrafficSecret()
++		NewEarlyStage(sp, k, false).Handshake(nil, k).ClientHandshakeTrafficSecret()
 +	})
 +
 +	// Retained-secret operations are deliberately keyed identically so
@@ -3219,7 +3411,7 @@ new file mode 100644
 +}
 diff --git a/src/crypto/tls/internal/tls13dec/permcount_test.go b/src/crypto/tls/internal/tls13dec/permcount_test.go
 new file mode 100644
-index 0000000..5bd3c86
+index 00000000..1405cdd2
 --- /dev/null
 +++ b/src/crypto/tls/internal/tls13dec/permcount_test.go
 @@ -0,0 +1,63 @@
@@ -3251,7 +3443,7 @@ index 0000000..5bd3c86
 +			p := shadowProfile(p, rec)
 +			psk, shared := make([]byte, 64), make([]byte, 32)
 +			th, nonce := make([]byte, 64), make([]byte, 8)
-+			e := NewEarlyStage(p, psk)
++			e := NewEarlyStage(p, psk, true)
 +			rbk := e.BinderKey(false)
 +			p.Finished(rbk, th)
 +			early := e.earlyTraffic(th)
@@ -3288,7 +3480,7 @@ index 0000000..5bd3c86
 +}
 diff --git a/src/crypto/tls/internal/tls13dec/permrecompute_test.go b/src/crypto/tls/internal/tls13dec/permrecompute_test.go
 new file mode 100644
-index 0000000..207ead4
+index 00000000..b715f9fa
 --- /dev/null
 +++ b/src/crypto/tls/internal/tls13dec/permrecompute_test.go
 @@ -0,0 +1,66 @@
@@ -3330,7 +3522,7 @@ index 0000000..207ead4
 +		eTrunk := framedSequence([]byte("tls13 "), []byte("psk_"), psk)
 +		early := recomputeTuple(p, eTrunk, th, "cet", "ees")
 +		binder := recomputeTuple(p, eTrunk, nil, "rbk", "drv")
-+		e := NewEarlyStage(p, psk)
++		e := NewEarlyStage(p, psk, true)
 +		check := func(got, want []byte) {
 +			t.Helper()
 +			if !bytes.Equal(got, want) {
@@ -3358,11 +3550,148 @@ index 0000000..207ead4
 +		check(a.ExporterMasterSecret(), app[2])
 +	}
 +}
+diff --git a/src/crypto/tls/internal/tls13dec/review_test.go b/src/crypto/tls/internal/tls13dec/review_test.go
+new file mode 100644
+index 00000000..78d4bd00
+--- /dev/null
++++ b/src/crypto/tls/internal/tls13dec/review_test.go
+@@ -0,0 +1,130 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package tls13dec
++
++import (
++	"bytes"
++	"testing"
++)
++
++func TestEngineBinderRequiresPSK(t *testing.T) {
++	for _, p := range []*Profile{SHAKE256, TurboSHAKE256, Duplex} {
++		t.Run(profileNames[p], func(t *testing.T) {
++			for _, psk := range [][]byte{nil, {}} {
++				for _, imported := range []bool{false, true} {
++					e := NewEarlyStage(p, psk, false)
++					mustPanic(t, func() { e.BinderKey(imported) })
++					e.Handshake(ptn(32), ptn(64)).Destroy()
++				}
++			}
++		})
++	}
++}
++
++func TestEngineRatchetRejectsDrv(t *testing.T) {
++	for _, p := range []*Profile{SHAKE256, TurboSHAKE256, Duplex} {
++		t.Run(profileNames[p], func(t *testing.T) {
++			for _, outputs := range [][]output{
++				{{"drv", 64}}, {{"rbk", 64}, {"drv", 64}}, {{"drv", 64}, {"rbk", 64}},
++			} {
++				e := p.initEngine(ptn(64))
++				want := e.Clone().Final("rss", nil, SecretSize)
++				mustPanic(t, func() { e.RatchetN(outputs) })
++				if got := e.Final("rss", nil, SecretSize); !bytes.Equal(got, want) {
++					t.Fatal("rejected descriptors changed engine")
++				}
++			}
++		})
++	}
++}
++
++func TestEngineEarlyBranchLifetime(t *testing.T) {
++	for _, p := range []*Profile{SHAKE256, TurboSHAKE256, Duplex} {
++		t.Run(profileNames[p], func(t *testing.T) {
++			for _, earlyData := range []bool{false, true} {
++				for _, psk := range [][]byte{nil, ptn(64)} {
++					e := NewEarlyStage(p, psk, earlyData)
++					if (e.e0 != nil) != (earlyData && len(psk) != 0) {
++						t.Fatal("E0 does not match early-data eligibility")
++					}
++					branch := e.e0
++					var binder []byte
++					if len(psk) != 0 {
++						binder = e.BinderKey(false)
++					}
++					e.DestroyEarlyData()
++					e.DestroyEarlyData()
++					if e.e0 != nil {
++						t.Fatal("E0 was not detached")
++					}
++					if branch != nil {
++						assertRetiredEngine(t, branch)
++					}
++					if len(psk) != 0 && !bytes.Equal(binder, e.BinderKey(false)) {
++						t.Fatal("retiring E0 changed the binder")
++					}
++					mustPanic(t, func() { e.ClientEarlyTrafficSecret(ptn(64)) })
++					e.Handshake(ptn(32), ptn(64)).Destroy()
++				}
++			}
++			e := NewEarlyStage(p, ptn(64), true)
++			branch := e.e0
++			e.ClientEarlyTrafficSecret(ptn(64))
++			if e.e0 != nil {
++				t.Fatal("FinalN did not retire E0")
++			}
++			assertRetiredEngine(t, branch)
++			e.DestroyEarlyData()
++			e.Destroy()
++		})
++	}
++}
++
++func TestEngineResumptionUsesFinal(t *testing.T) {
++	for _, p := range []*Profile{SHAKE256, TurboSHAKE256, Duplex} {
++		t.Run(profileNames[p], func(t *testing.T) {
++			a := NewEarlyStage(p, ptn(64), false).Handshake(ptn(32), ptn(64)).Application(ptn(64))
++			trunk, leaves := a.t, a.leaves
++			want := trunk.Clone().Final("rss", ptn(64), SecretSize)
++			if got := a.ResumptionMasterSecret(ptn(64)); !bytes.Equal(got, want) {
++				t.Error("resumption secret did not use Final")
++			}
++			assertRetiredEngine(t, trunk)
++			if a.t != nil || a.leaves != nil {
++				t.Error("application stage retained state")
++			}
++			for _, leaf := range leaves {
++				if !bytes.Equal(leaf, make([]byte, len(leaf))) {
++					t.Error("application leaf was not cleared")
++				}
++			}
++			mustPanic(t, a.Destroy)
++			mustPanic(t, func() { a.ResumptionMasterSecret(nil) })
++		})
++	}
++}
++
++func TestEngineRecordKeyCapacity(t *testing.T) {
++	for _, p := range []*Profile{SHAKE256, TurboSHAKE256, Duplex} {
++		t.Run(profileNames[p], func(t *testing.T) {
++			for _, keyLen := range []int{16, 32} {
++				key, iv := p.TrafficKeys(ptn(64), keyLen, 12)
++				_, hkey, hiv := p.HandshakeKeys(ptn(64), keyLen, 12)
++				_, akey, aiv := p.ApplicationKeys(ptn(64), keyLen, 12)
++				for _, pair := range [][2][]byte{{key, iv}, {hkey, hiv}, {akey, aiv}} {
++					wantIV := bytes.Clone(pair[1])
++					if cap(pair[0]) != keyLen {
++						t.Errorf("key capacity = %d, want %d", cap(pair[0]), keyLen)
++					}
++					grown := append(pair[0], 0xff)
++					grown[keyLen] ^= 0xff
++					if !bytes.Equal(pair[1], wantIV) {
++						t.Error("appending to the key overwrote the IV")
++					}
++				}
++			}
++		})
++	}
++}
 diff --git a/src/crypto/tls/internal/tls13dec/schedule.go b/src/crypto/tls/internal/tls13dec/schedule.go
 new file mode 100644
+index 00000000..3a9dfb72
 --- /dev/null
 +++ b/src/crypto/tls/internal/tls13dec/schedule.go
-@@ -0,0 +1,276 @@
+@@ -0,0 +1,288 @@
 +// Copyright 2026 The Go Authors. All rights reserved.
 +// Use of this source code is governed by a BSD-style
 +// license that can be found in the LICENSE file.
@@ -3382,11 +3711,11 @@ new file mode 100644
 +	earlyTH     []byte
 +}
 +
-+func NewEarlyStage(p *Profile, psk []byte) *EarlyStage {
++func NewEarlyStage(p *Profile, psk []byte, earlyData bool) *EarlyStage {
 +	st := p.initEngine()
 +	st.Absorb("psk_", psk)
 +	e := &EarlyStage{e: st, psk: len(psk) != 0}
-+	if e.psk {
++	if e.psk && earlyData {
 +		e.e0 = st.Clone()
 +	}
 +	return e
@@ -3406,7 +3735,7 @@ new file mode 100644
 +	e.requireLive()
 +	if e.early == nil {
 +		if e.e0 == nil {
-+			panic("tls13dec: early traffic requires a PSK")
++			panic("tls13dec: early traffic is not possible")
 +		}
 +		if e.h == nil {
 +			clear(e.BinderKey(false))
@@ -3420,7 +3749,7 @@ new file mode 100644
 +	return e.early
 +}
 +
-+// BinderKey fixes the PSK kind on first use. Imported-PSK callers select
++// BinderKey requires a PSK and fixes its kind on first use. Imported-PSK callers select
 +// it before requesting early traffic; otherwise the default is resumption.
 +func (e *EarlyStage) BinderKey(imported bool) []byte {
 +	label := "rbk"
@@ -3431,6 +3760,9 @@ new file mode 100644
 +}
 +func (e *EarlyStage) binderKey(label string) []byte {
 +	e.requireLive()
++	if !e.psk {
++		panic("tls13dec: binder requires a PSK")
++	}
 +	if e.binder == nil {
 +		var values [][]byte
 +		e.h, values = e.e.RatchetN([]output{{label, SecretSize}})
@@ -3452,11 +3784,17 @@ new file mode 100644
 +	}
 +	e.clear()
 +}
-+func (e *EarlyStage) clear() {
++
++// DestroyEarlyData retires the pending 0-RTT branch when early data is
++// ruled out. It leaves the binder and handshake successor available.
++func (e *EarlyStage) DestroyEarlyData() {
 +	if e.e0 != nil {
 +		e.e0.Destroy()
 +		e.e0 = nil
 +	}
++}
++func (e *EarlyStage) clear() {
++	e.DestroyEarlyData()
 +	clear(e.binder)
 +	e.binder = nil
 +	for _, leaf := range e.early {
@@ -3550,6 +3888,9 @@ new file mode 100644
 +func (t *AppStage) Destroy() {
 +	t.traffic()
 +	t.t.Destroy()
++	t.clear()
++}
++func (t *AppStage) clear() {
 +	t.t = nil
 +	for _, leaf := range t.leaves {
 +		clear(leaf)
@@ -3558,15 +3899,15 @@ new file mode 100644
 +}
 +func (t *AppStage) ResumptionMasterSecret(th []byte) []byte {
 +	t.traffic()
-+	out := t.t.Derive("rss", th, SecretSize)
-+	t.Destroy()
++	out := t.t.Final("rss", th, SecretSize)
++	t.clear()
 +	return out
 +}
 +
 +// TrafficKeys derives one key block and splits it into a key and IV.
 +func (p *Profile) TrafficKeys(secret []byte, keyLen, ivLen int) (key, iv []byte) {
 +	block := p.expand(secret, "key", nil, keyLen+ivLen)
-+	return block[:keyLen], block[keyLen:]
++	return block[:keyLen:keyLen], block[keyLen:]
 +}
 +
 +// HandshakeKeys derives the Finished key and record material as one tuple.
@@ -3582,7 +3923,7 @@ new file mode 100644
 +func (p *Profile) recordKeys(secret []byte, label string, keyLen, ivLen int) (extra, key, iv []byte) {
 +	d := p.initEngine(secret)
 +	values := d.FinalN([]output{{label, SecretSize}, {"key", keyLen + ivLen}}, nil)
-+	return values[0], values[1][:keyLen], values[1][keyLen:]
++	return values[0], values[1][:keyLen:keyLen], values[1][keyLen:]
 +}
 +
 +func (p *Profile) ResumptionPSK(secret, nonce []byte) []byte {
@@ -3641,9 +3982,10 @@ new file mode 100644
 +}
 diff --git a/src/crypto/tls/internal/tls13dec/schedule_test.go b/src/crypto/tls/internal/tls13dec/schedule_test.go
 new file mode 100644
+index 00000000..fbf04b42
 --- /dev/null
 +++ b/src/crypto/tls/internal/tls13dec/schedule_test.go
-@@ -0,0 +1,288 @@
+@@ -0,0 +1,292 @@
 +// Copyright 2026 The Go Authors. All rights reserved.
 +// Use of this source code is governed by a BSD-style
 +// license that can be found in the LICENSE file.
@@ -3683,14 +4025,18 @@ new file mode 100644
 +func TestDerivationExample(t *testing.T) {
 +	for _, tc := range profiles() {
 +		t.Run(tc.name, func(t *testing.T) {
-+			// The no-PSK early trunk still absorbs an empty psk_ item.
-+			// The binder is an early leaf, with no ratchet or context.
++			// Check the low-level Ratchet encoding with an empty psk_ item.
++			// A no-PSK EarlyStage cannot produce a binder key.
 +			seq := framedSequence([]byte("tls13 "), []byte("psk_"), nil,
 +				[]byte("outs"), []byte{0, 2}, []byte("rbk"), []byte("out_"), []byte{0, 64},
 +				[]byte("drv"), []byte("out_"), []byte{0, 64})
 +			want := tc.oneShot(seq, 128)[:64]
-+			if got := NewEarlyStage(tc.profile, nil).BinderKey(false); !bytes.Equal(got, want) {
-+				t.Errorf("no-PSK binder key = %x, want %x", got, want)
++			e := tc.profile.initEngine()
++			e.Absorb("psk_", nil)
++			next, values := e.RatchetN([]output{{"rbk", SecretSize}})
++			defer next.Destroy()
++			if got := values[0]; !bytes.Equal(got, want) {
++				t.Errorf("Ratchet output = %x, want %x", got, want)
 +			}
 +		})
 +	}
@@ -3768,12 +4114,12 @@ new file mode 100644
 +	for _, tc := range profiles() {
 +		p := tc.profile
 +		psk, th := ptn(64), p.TranscriptHash([]byte("x"))
-+		a := NewEarlyStage(p, psk).Handshake(nil, th).ServerHandshakeTrafficSecret()
-+		b := NewEarlyStage(p, psk).Handshake([]byte{}, th).ServerHandshakeTrafficSecret()
++		a := NewEarlyStage(p, psk, false).Handshake(nil, th).ServerHandshakeTrafficSecret()
++		b := NewEarlyStage(p, psk, false).Handshake([]byte{}, th).ServerHandshakeTrafficSecret()
 +		if !bytes.Equal(a, b) {
 +			t.Errorf("%s: nil and empty shared secrets disagree", tc.name)
 +		}
-+		st := NewEarlyStage(p, psk).e.Ratchet()
++		st := NewEarlyStage(p, psk, false).e.Ratchet()
 +		st.Absorb("shs_", nil)
 +		if bytes.Equal(a, st.Derive("sht", th, SecretSize)) {
 +			t.Errorf("%s: PSK-only absorbed an empty shs_ item", tc.name)
@@ -3807,7 +4153,7 @@ new file mode 100644
 +func TestLeavesSuiteIndependent(t *testing.T) {
 +	psk := bytes.Repeat([]byte{1}, 64)
 +	th := TurboSHAKE256.TranscriptHash([]byte("ch"))
-+	e := NewEarlyStage(TurboSHAKE256, psk)
++	e := NewEarlyStage(TurboSHAKE256, psk, true)
 +	a := e.ClientEarlyTrafficSecret(th)
 +	if c := e.ClientEarlyTrafficSecret(th); !bytes.Equal(a, c) {
 +		t.Error("derive disturbed the trunk")
@@ -3832,7 +4178,7 @@ new file mode 100644
 +func TestRetiredStages(t *testing.T) {
 +	for _, tc := range profiles() {
 +		t.Run(tc.name, func(t *testing.T) {
-+			e := NewEarlyStage(tc.profile, ptn(64))
++			e := NewEarlyStage(tc.profile, ptn(64), false)
 +			h := e.Handshake(ptn(32), ptn(64))
 +			mustPanic(t, func() { e.BinderKey(false) })
 +			mustPanic(t, func() { e.e.Absorb("psk_", nil) })
@@ -3856,8 +4202,8 @@ new file mode 100644
 +			p := tc.profile
 +			psk, shared := ptn(64), ptn(32)
 +			th1, th2 := bytes.Repeat([]byte{1}, 64), bytes.Repeat([]byte{2}, 64)
-+			h1 := NewEarlyStage(p, psk).Handshake(shared, th1)
-+			h2 := NewEarlyStage(p, psk).Handshake(shared, th2)
++			h1 := NewEarlyStage(p, psk, false).Handshake(shared, th1)
++			h2 := NewEarlyStage(p, psk, false).Handshake(shared, th2)
 +			if bytes.Equal(h1.ClientHandshakeTrafficSecret(), h2.ClientHandshakeTrafficSecret()) {
 +				t.Error("handshake traffic failed to bind TH_SH")
 +			}
@@ -3865,7 +4211,7 @@ new file mode 100644
 +			if !bytes.Equal(a1.ClientApplicationTrafficSecret(), a2.ClientApplicationTrafficSecret()) {
 +				t.Error("TH_SH leaked into the H-to-T ratchet")
 +			}
-+			a3 := NewEarlyStage(p, psk).Handshake(shared, th1).Application(th2)
++			a3 := NewEarlyStage(p, psk, false).Handshake(shared, th1).Application(th2)
 +			if bytes.Equal(a1.ClientApplicationTrafficSecret(), a3.ClientApplicationTrafficSecret()) {
 +				t.Error("application traffic failed to bind TH_SF")
 +			}
@@ -3880,7 +4226,7 @@ new file mode 100644
 +	for _, tc := range profiles() {
 +		p := tc.profile
 +		th := ptn(64)
-+		h := NewEarlyStage(p, ptn(64)).Handshake(ptn(32), th)
++		h := NewEarlyStage(p, ptn(64), false).Handshake(ptn(32), th)
 +		want := h.ClientHandshakeTrafficSecret()
 +		th[0] ^= 1
 +		if !bytes.Equal(want, h.ClientHandshakeTrafficSecret()) {
@@ -3912,20 +4258,20 @@ new file mode 100644
 +				[]byte("shs_"), first, []byte("shs_"), second,
 +				[]byte("th__"), th, []byte("outs"), []byte{0, 2},
 +				[]byte("cht"), []byte("out_"), []byte{0, 64}, []byte("sht"), []byte("out_"), []byte{0, 64})
-+			h := NewEarlyStage(p, psk).HandshakeComponents([][]byte{first, second}, th)
++			h := NewEarlyStage(p, psk, false).HandshakeComponents([][]byte{first, second}, th)
 +			got := h.ClientHandshakeTrafficSecret()
 +			if want := tc.oneShot(hSeq, 2*SecretSize)[:SecretSize]; !bytes.Equal(got, want) {
 +				t.Errorf("component framing = %x, want %x", got, want)
 +			}
 +			joined := append(bytes.Clone(first), second...)
-+			if bytes.Equal(got, NewEarlyStage(p, psk).Handshake(joined, th).ClientHandshakeTrafficSecret()) {
++			if bytes.Equal(got, NewEarlyStage(p, psk, false).Handshake(joined, th).ClientHandshakeTrafficSecret()) {
 +				t.Error("component boundaries were lost")
 +			}
-+			if bytes.Equal(got, NewEarlyStage(p, psk).HandshakeComponents([][]byte{second, first}, th).ClientHandshakeTrafficSecret()) {
++			if bytes.Equal(got, NewEarlyStage(p, psk, false).HandshakeComponents([][]byte{second, first}, th).ClientHandshakeTrafficSecret()) {
 +				t.Error("component order was lost")
 +			}
 +			otherTH := p.TranscriptHash([]byte("another ServerHello"))
-+			other := NewEarlyStage(p, psk).HandshakeComponents([][]byte{first, second}, otherTH)
++			other := NewEarlyStage(p, psk, false).HandshakeComponents([][]byte{first, second}, otherTH)
 +			if !bytes.Equal(h.Application(th).ClientApplicationTrafficSecret(), other.Application(th).ClientApplicationTrafficSecret()) {
 +				t.Error("hybrid TH_SH leaked into the H-to-T ratchet")
 +			}
@@ -3934,6 +4280,7 @@ new file mode 100644
 +}
 diff --git a/src/crypto/tls/internal/tls13dec/testdata/appendix-current.json b/src/crypto/tls/internal/tls13dec/testdata/appendix-current.json
 new file mode 100644
+index 00000000..fc416134
 --- /dev/null
 +++ b/src/crypto/tls/internal/tls13dec/testdata/appendix-current.json
 @@ -0,0 +1,247 @@
@@ -4136,7 +4483,7 @@ new file mode 100644
 +    "c_ap_traffic": "77ceb1e3e76550a0b5a8c5c10a19a2035ece0371f895d267e0900fc9e096ee025243d8f49c37089fe5ec40517d588f6ff224efc72eb6778686238222fbc42ed4",
 +    "s_ap_traffic": "f93f2bbc9c0843ac1a5faf05e1224395fec1e19d75f0fc66d53ff03d113e7ee07e59cc8ece7f62337dddaa7d24cad015e33f56ad9efde93476fb63acf53155cb",
 +    "exporter_secret": "1490be6dcd7cf9991c4eec4de979325c915d3500f02aef6da1878b281037522ae27febf094b5efeb7c27afc3e8fc802b0552d66e10bbdf4e46e342c91b0f6556",
-+    "resumption_secret": "a5f816bfb0cc2e7687ab33bea7ca5f6ea99c22b11db1908ac8ccdacfbd4f6aaab4a8762f802c426f96856c6fcaa0cd2e5eebbd6ff7302f559cdde4d130dd0024",
++    "resumption_secret": "1deca33fd19070fcd6657cca31d6adb548d66b47334c4f05b12a57d290aaee7f7830235d9aab35639e9fe5193049282354c383aff5f6c0685844f6eb5a914498",
 +    "key_block": "5d73440bdd3c6c6afc06b3b24b3ee8c5bc92290b0b7b3c5b4766389c",
 +    "write_key = key_block[0..16]": "5d73440bdd3c6c6afc06b3b24b3ee8c5",
 +    "write_iv  = key_block[16..28]": "bc92290b0b7b3c5b4766389c",
@@ -4148,8 +4495,8 @@ new file mode 100644
 +    "key_block (server generation 1)": "13e9ded31d076f6d2e5e31281315804e295c23743e6e94dea04e14d8",
 +    "app_traffic_secret_2 (lookahead)": "3c2c4ef1a7eaf575c5df10e69cddbc84d1a26b59af96fab089da551365f6f45ac568c01c376b6cc1946cd54d127ca9b82297fee23c0c6a8b16dcc69fcab021ee",
 +    "server_app_traffic_secret_2 (lookahead)": "cd3ec14321b6c79f5d57e35442ae4b5d9fb1b971a213404822bc756c9b3635d6f5c5422fd4dccfe7bb32273d66935f723613cff4f8080128bb7f72fec3d28da7",
-+    "resumption_psk (nonce)": "e4491e0ccad480acde03533f1997dfc1cfcf56506fd28ce862e0326d55d059344019fffccde61e9e9f0aaba11f885c4cac8d64a6e710ad4ea9d29ee2c2bd2275",
-+    "resumption_psk (empty nonce)": "c86fc1a69d2317a010135f00f720774116f764cc3cb3f1c78910ebc683aa68737bc1cf1a0d84b3f5de21d95755a8d590fc4eafb5c9dd95ceb4afc628f1b6f40b",
++    "resumption_psk (nonce)": "a05a037f4927c782638b9ca77dd15c0d6693cc1af168ed064e489a5a7a07c028c84708765aded97470ce03212e601fe7dd3fa3cb07dc5af65f4b7309fb52958d",
++    "resumption_psk (empty nonce)": "367ddca3fc29fdeec0c55dd6f4f9c0413ba90332d2d45f97396d444f08ff9f8eaf991c1718fc746bf6ea9bfb1ccc32757d4921950eb3752f3dbe42b0227cf14f",
 +    "exporter_label_secret": "c5d7deee4b8f8a8603c358162dc3f55d306da028b7e4a9d15f02c13deb3667fff0fef831e597e4d5b14ed2fb0cab8a91bfb8878575ac0fcaac561ad214461cca",
 +    "TLS-Exporter (32 octets)": "de704e28cf2bd78361e5ccc8261d662f90899024fba8c329d9b09dd52bea4231",
 +    "early_exporter_label_secret": "be5ec54c5e603475fb76fc2194bb3f4bedf4acf300742e3468d42e20e9edd78218dedd3d89abe05b3ac829e85cb6aecbc704f943e1d4287a10ba9ce5aa006a20",
@@ -4186,7 +4533,7 @@ new file mode 100644
 +}
 diff --git a/src/crypto/tls/internal/tls13dec/turboshake.go b/src/crypto/tls/internal/tls13dec/turboshake.go
 new file mode 100644
-index 0000000..7a615ca
+index 00000000..7a615caa
 --- /dev/null
 +++ b/src/crypto/tls/internal/tls13dec/turboshake.go
 @@ -0,0 +1,125 @@
@@ -4317,7 +4664,7 @@ index 0000000..7a615ca
 +}
 diff --git a/src/crypto/tls/internal/tls13dec/turboshake_test.go b/src/crypto/tls/internal/tls13dec/turboshake_test.go
 new file mode 100644
-index 0000000..aa38006
+index 00000000..aa380064
 --- /dev/null
 +++ b/src/crypto/tls/internal/tls13dec/turboshake_test.go
 @@ -0,0 +1,156 @@
@@ -4479,6 +4826,7 @@ index 0000000..aa38006
 +}
 diff --git a/src/crypto/tls/internal/tls13dec/vectors_test.go b/src/crypto/tls/internal/tls13dec/vectors_test.go
 new file mode 100644
+index 00000000..18230e09
 --- /dev/null
 +++ b/src/crypto/tls/internal/tls13dec/vectors_test.go
 @@ -0,0 +1,85 @@
@@ -4568,7 +4916,7 @@ new file mode 100644
 +	}
 +}
 diff --git a/src/crypto/tls/key_schedule.go b/src/crypto/tls/key_schedule.go
-index 97f4993..1d09ba6 100644
+index 97f4993a..1d09ba62 100644
 --- a/src/crypto/tls/key_schedule.go
 +++ b/src/crypto/tls/key_schedule.go
 @@ -65,12 +65,14 @@ type keyExchange interface {
@@ -4690,9 +5038,10 @@ index 97f4993..1d09ba6 100644
  }
 diff --git a/src/crypto/tls/key_schedule_kdf.go b/src/crypto/tls/key_schedule_kdf.go
 new file mode 100644
+index 00000000..f969e89e
 --- /dev/null
 +++ b/src/crypto/tls/key_schedule_kdf.go
-@@ -0,0 +1,395 @@
+@@ -0,0 +1,406 @@
 +// Copyright 2026 The Go Authors. All rights reserved.
 +// Use of this source code is governed by a BSD-style
 +// license that can be found in the LICENSE file.
@@ -4738,7 +5087,10 @@ new file mode 100644
 +
 +	// setPSK starts the early stage keyed by psk. Not called for a
 +	// handshake without a PSK; deriveHandshake then starts it with nil.
-+	setPSK(psk []byte)
++	// earlyData says whether 0-RTT is possible for this handshake.
++	setPSK(psk []byte, earlyData bool)
++	// destroyEarlyData retires any pending 0-RTT branch after HRR.
++	destroyEarlyData()
 +	// resumptionBinder computes a resumption PSK binder over the current
 +	// (partial-ClientHello) transcript.
 +	resumptionBinder(transcript hash.Hash) []byte
@@ -4866,9 +5218,11 @@ new file mode 100644
 +func (h *hkdfSchedule) newTranscript() hash.Hash { return h.suite.hash.New() }
 +func (h *hkdfSchedule) secretLen() int           { return h.suite.hash.Size() }
 +
-+func (h *hkdfSchedule) setPSK(psk []byte) {
++func (h *hkdfSchedule) setPSK(psk []byte, earlyData bool) {
 +	h.early = tls13.NewEarlySecret(h.suite.hash.New, psk)
 +}
++
++func (h *hkdfSchedule) destroyEarlyData() {}
 +
 +func (h *hkdfSchedule) ensureEarly() {
 +	if h.early == nil {
@@ -4972,18 +5326,24 @@ new file mode 100644
 +func (d *decSchedule) newTranscript() hash.Hash { return d.p.NewTranscriptHash() }
 +func (d *decSchedule) secretLen() int           { return tls13dec.SecretSize }
 +
-+func (d *decSchedule) setPSK(psk []byte) {
++func (d *decSchedule) setPSK(psk []byte, earlyData bool) {
 +	d.requireLive()
 +	if d.early != nil {
 +		d.early.Destroy()
 +	}
-+	d.early = tls13dec.NewEarlyStage(d.p, psk)
++	d.early = tls13dec.NewEarlyStage(d.p, psk, earlyData)
++}
++
++func (d *decSchedule) destroyEarlyData() {
++	if d.early != nil {
++		d.early.DestroyEarlyData()
++	}
 +}
 +
 +func (d *decSchedule) ensureEarly() {
 +	d.requireLive()
 +	if d.early == nil {
-+		d.early = tls13dec.NewEarlyStage(d.p, nil)
++		d.early = tls13dec.NewEarlyStage(d.p, nil, false)
 +	}
 +}
 +
@@ -5090,6 +5450,7 @@ new file mode 100644
 +}
 diff --git a/src/crypto/tls/key_schedule_kdf_test.go b/src/crypto/tls/key_schedule_kdf_test.go
 new file mode 100644
+index 00000000..2d9cc4d6
 --- /dev/null
 +++ b/src/crypto/tls/key_schedule_kdf_test.go
 @@ -0,0 +1,338 @@
@@ -5141,7 +5502,7 @@ new file mode 100644
 +			s := newTLS13Schedule(cipherSuiteTLS13ByID(TLS_AES_128_GCM_SHA256), p)
 +			th := s.newTranscript()
 +			th.Write([]byte("truncated ClientHello"))
-+			s.setPSK(value(`TranscriptHash("psk")`))
++			s.setPSK(value(`TranscriptHash("psk")`), true)
 +			check("binder verify_data", s.resumptionBinder(th))
 +			th.Reset()
 +			th.Write([]byte("ClientHello"))
@@ -5247,7 +5608,7 @@ new file mode 100644
 +			_, gk, gv := sched.trafficKey(gotCHS, QUICEncryptionLevelHandshake)
 +
 +			// reference: direct tls13dec calls.
-+			e := tls13dec.NewEarlyStage(prof, nil)
++			e := tls13dec.NewEarlyStage(prof, nil, false)
 +			h := e.Handshake(sharedKey, thSH.Sum(nil))
 +			wantCHS := h.ClientHandshakeTrafficSecret()
 +			wantSHS := h.ServerHandshakeTrafficSecret()
@@ -5419,12 +5780,12 @@ new file mode 100644
 +			serverSchedule, clientSchedule := newTLS13Schedule(suite, tc.p), newTLS13Schedule(suite, tc.p)
 +			serverSchedule.deriveHandshake(server, th)
 +			clientSchedule.deriveHandshake(client, th)
-+			direct := tls13dec.NewEarlyStage(tc.p, nil).HandshakeComponents(server, th.Sum(nil))
++			direct := tls13dec.NewEarlyStage(tc.p, nil, false).HandshakeComponents(server, th.Sum(nil))
 +			got := serverSchedule.clientHandshakeTrafficSecret(th)
 +			checkEqual(t, "hybrid client/server c_hs_traffic", got, clientSchedule.clientHandshakeTrafficSecret(th))
 +			checkEqual(t, "hybrid separately tagged c_hs_traffic", got, direct.ClientHandshakeTrafficSecret())
 +			checkEqual(t, "hybrid separately tagged s_hs_traffic", serverSchedule.serverHandshakeTrafficSecret(th), direct.ServerHandshakeTrafficSecret())
-+			concatenated := tls13dec.NewEarlyStage(tc.p, nil).Handshake(bytes.Join(server, nil), th.Sum(nil))
++			concatenated := tls13dec.NewEarlyStage(tc.p, nil, false).Handshake(bytes.Join(server, nil), th.Sum(nil))
 +			if bytes.Equal(got, concatenated.ClientHandshakeTrafficSecret()) {
 +				t.Error("XOF wrapper concatenated hybrid components before framing")
 +			}
@@ -5433,6 +5794,7 @@ new file mode 100644
 +}
 diff --git a/src/crypto/tls/schedule_erasure_test.go b/src/crypto/tls/schedule_erasure_test.go
 new file mode 100644
+index 00000000..763906ae
 --- /dev/null
 +++ b/src/crypto/tls/schedule_erasure_test.go
 @@ -0,0 +1,235 @@
@@ -5470,7 +5832,7 @@ new file mode 100644
 +				suite := cipherSuiteTLS13ByID(TLS_AES_128_GCM_SHA256)
 +				early := newTLS13Schedule(suite, p).(*decSchedule)
 +				psk := bytes.Repeat([]byte{42}, 64)
-+				early.setPSK(psk)
++				early.setPSK(psk, true)
 +				early.resumptionBinder(early.newTranscript())
 +				abandoned := early.early
 +				c := Client(&discardConn{}, &Config{})
@@ -5529,7 +5891,7 @@ new file mode 100644
 +				suite := cipherSuiteTLS13ByID(TLS_AES_128_GCM_SHA256)
 +				psk := bytes.Repeat([]byte{42}, 64)
 +				early := newTLS13Schedule(suite, p).(*decSchedule)
-+				early.setPSK(psk)
++				early.setPSK(psk, true)
 +				early.resumptionBinder(early.newTranscript())
 +				abandoned := early.early
 +				hrr := &serverHelloMsg{
@@ -5673,6 +6035,7 @@ new file mode 100644
 +}
 diff --git a/src/crypto/tls/schedule_owner_test.go b/src/crypto/tls/schedule_owner_test.go
 new file mode 100644
+index 00000000..d449de83
 --- /dev/null
 +++ b/src/crypto/tls/schedule_owner_test.go
 @@ -0,0 +1,155 @@
@@ -5697,10 +6060,10 @@ new file mode 100644
 +		t.Run(fmt.Sprintf("%04x", kdfForProfile(p)), func(t *testing.T) {
 +			s := newTLS13Schedule(cipherSuiteTLS13ByID(TLS_AES_128_GCM_SHA256), p).(*decSchedule)
 +			psk := bytes.Repeat([]byte{42}, tls13dec.SecretSize)
-+			s.setPSK(psk)
++			s.setPSK(psk, true)
 +			s.resumptionBinder(s.newTranscript())
 +			early := s.early
-+			s.setPSK(psk)
++			s.setPSK(psk, true)
 +			expectRetiredStage(t, func() { early.BinderKey(false) })
 +			expectRetiredStage(t, func() { early.ClientEarlyTrafficSecret(make([]byte, 64)) })
 +			if !bytes.Equal(psk, bytes.Repeat([]byte{42}, tls13dec.SecretSize)) {
@@ -5719,7 +6082,7 @@ new file mode 100644
 +			var early []*tls13dec.EarlyStage
 +			for _, traffic := range []bool{false, true} {
 +				s := owner.newSchedule(suite, p).(*decSchedule)
-+				s.setPSK(psk)
++				s.setPSK(psk, true)
 +				s.resumptionBinder(s.newTranscript())
 +				if traffic {
 +					s.clientEarlyTrafficSecret(s.newTranscript())
@@ -5765,7 +6128,7 @@ new file mode 100644
 +			defer owner.Close()
 +			suite := cipherSuiteTLS13ByID(TLS_AES_128_GCM_SHA256)
 +			offered := owner.newSchedule(suite, p).(*decSchedule)
-+			offered.setPSK(bytes.Repeat([]byte{42}, tls13dec.SecretSize))
++			offered.setPSK(bytes.Repeat([]byte{42}, tls13dec.SecretSize), true)
 +			offered.resumptionBinder(offered.newTranscript())
 +			early := offered.early
 +
@@ -5806,7 +6169,7 @@ new file mode 100644
 +			suite := cipherSuiteTLS13ByID(TLS_AES_128_GCM_SHA256)
 +			psk := bytes.Repeat([]byte{42}, tls13dec.SecretSize)
 +			early := c.scheduleOwner.newSchedule(suite, p).(*decSchedule)
-+			early.setPSK(psk)
++			early.setPSK(psk, true)
 +			early.resumptionBinder(early.newTranscript())
 +			abandoned := early.early
 +			read := false
@@ -5833,6 +6196,7 @@ new file mode 100644
 +}
 diff --git a/src/crypto/tls/schedule_profile.go b/src/crypto/tls/schedule_profile.go
 new file mode 100644
+index 00000000..c49096d7
 --- /dev/null
 +++ b/src/crypto/tls/schedule_profile.go
 @@ -0,0 +1,75 @@
@@ -5913,6 +6277,7 @@ new file mode 100644
 +}
 diff --git a/src/crypto/tls/schedule_profile_test.go b/src/crypto/tls/schedule_profile_test.go
 new file mode 100644
+index 00000000..d8e83a85
 --- /dev/null
 +++ b/src/crypto/tls/schedule_profile_test.go
 @@ -0,0 +1,137 @@
@@ -6054,9 +6419,10 @@ new file mode 100644
 +	}
 +}
 diff --git a/src/crypto/tls/ticket.go b/src/crypto/tls/ticket.go
+index 11f7efde..2eefaffc 100644
 --- a/src/crypto/tls/ticket.go
 +++ b/src/crypto/tls/ticket.go
-@@ -21,7 +21,7 @@
+@@ -21,7 +21,7 @@ import (
  type SessionState struct {
  	// Encoded as a SessionState (in the language of RFC 8446, Section 3).
  	//
@@ -6065,7 +6431,7 @@ diff --git a/src/crypto/tls/ticket.go b/src/crypto/tls/ticket.go
  	//
  	//   opaque Certificate<1..2^24-1>;
  	//
-@@ -54,6 +54,7 @@
+@@ -54,6 +54,7 @@ type SessionState struct {
  	//               };
  	//           };
  	//       };
@@ -6073,7 +6439,7 @@ diff --git a/src/crypto/tls/ticket.go b/src/crypto/tls/ticket.go
  	//   } SessionState;
  	//
  	// The format can be extended backwards-compatibly by adding new fields at
-@@ -93,6 +94,8 @@
+@@ -93,6 +94,8 @@ type SessionState struct {
  	verifiedChains   [][]*x509.Certificate
  	alpnProtocol     string // only set if EarlyData is true
  
@@ -6082,7 +6448,7 @@ diff --git a/src/crypto/tls/ticket.go b/src/crypto/tls/ticket.go
  	// Client-side TLS 1.3-only fields.
  	useBy  uint64 // seconds since UNIX epoch
  	ageAdd uint32
-@@ -111,11 +114,15 @@
+@@ -111,11 +114,15 @@ type SessionState struct {
  func (s *SessionState) Bytes() ([]byte, error) {
  	var b cryptobyte.Builder
  	b.AddUint16(s.version)
@@ -6091,9 +6457,8 @@ diff --git a/src/crypto/tls/ticket.go b/src/crypto/tls/ticket.go
 -		b.AddUint8(2) // client
 -	} else {
 -		b.AddUint8(1) // server
--	}
 +		typ = 2
-+	}
+ 	}
 +	// Distinct types prevent older readers from using a dec PSK as HKDF.
 +	if s.scheduleProfile != 0 {
 +		typ += 2
@@ -6102,7 +6467,7 @@ diff --git a/src/crypto/tls/ticket.go b/src/crypto/tls/ticket.go
  	b.AddUint16(s.cipherSuite)
  	addUint64(&b, s.createdAt)
  	b.AddUint8LengthPrefixed(func(b *cryptobyte.Builder) {
-@@ -172,6 +179,9 @@
+@@ -172,6 +179,9 @@ func (s *SessionState) Bytes() ([]byte, error) {
  	} else {
  		b.AddUint16(uint16(s.curveID))
  	}
@@ -6112,7 +6477,7 @@ diff --git a/src/crypto/tls/ticket.go b/src/crypto/tls/ticket.go
  	return b.Bytes()
  }
  
-@@ -210,9 +220,9 @@
+@@ -210,9 +220,9 @@ func ParseSessionState(data []byte) (*SessionState, error) {
  		ss.Extra = append(ss.Extra, e)
  	}
  	switch typ {
@@ -6124,7 +6489,7 @@ diff --git a/src/crypto/tls/ticket.go b/src/crypto/tls/ticket.go
  		ss.isClient = true
  	default:
  		return nil, errors.New("tls: unknown session encoding")
-@@ -290,6 +300,11 @@
+@@ -290,6 +300,11 @@ func ParseSessionState(data []byte) (*SessionState, error) {
  			return nil, errors.New("tls: invalid session encoding")
  		}
  	}
@@ -6136,7 +6501,7 @@ diff --git a/src/crypto/tls/ticket.go b/src/crypto/tls/ticket.go
  	return ss, nil
  }
  
-@@ -299,6 +314,7 @@
+@@ -299,6 +314,7 @@ func (c *Conn) sessionState() *SessionState {
  	return &SessionState{
  		version:          c.vers,
  		cipherSuite:      c.cipherSuite,
@@ -6145,7 +6510,7 @@ diff --git a/src/crypto/tls/ticket.go b/src/crypto/tls/ticket.go
  		alpnProtocol:     c.clientProtocol,
  		peerCertificates: c.peerCertificates,
 diff --git a/src/crypto/tls/tls_test.go b/src/crypto/tls/tls_test.go
-index 8632239..971d064 100644
+index 86322390..971d0644 100644
 --- a/src/crypto/tls/tls_test.go
 +++ b/src/crypto/tls/tls_test.go
 @@ -971,7 +971,7 @@ func TestCloneNonFuncFields(t *testing.T) {
@@ -6167,6 +6532,7 @@ index 8632239..971d064 100644
  	if !reflect.DeepEqual(&c1, c2) {
 diff --git a/src/crypto/tls/xof_interop_test.go b/src/crypto/tls/xof_interop_test.go
 new file mode 100644
+index 00000000..3ae35cc8
 --- /dev/null
 +++ b/src/crypto/tls/xof_interop_test.go
 @@ -0,0 +1,354 @@
@@ -6525,7 +6891,7 @@ new file mode 100644
 +	return Certificate{Certificate: [][]byte{der}, PrivateKey: key}
 +}
 diff --git a/src/go/build/deps_test.go b/src/go/build/deps_test.go
-index f4b7e9d..5dbae55 100644
+index f4b7e9da..5dbae554 100644
 --- a/src/go/build/deps_test.go
 +++ b/src/go/build/deps_test.go
 @@ -597,6 +597,9 @@ var depsRules = `

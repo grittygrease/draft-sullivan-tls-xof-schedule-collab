@@ -63,6 +63,24 @@ func duplexMustPanic(t *testing.T, f func()) {
 	f()
 }
 
+func TestDuplexSeedIsInitOnly(t *testing.T) {
+	p := newDuplexProfile(nil)
+	for _, seeded := range []bool{false, true} {
+		d := p.Init()
+		if seeded {
+			d = p.FromSecret([]byte("secret"))
+			if !d.holdsSecret || d.ctag != ctagContext {
+				t.Fatal("Init seed did not key the engine")
+			}
+		}
+		before := d.Clone()
+		duplexMustPanic(t, func() { d.Absorb("seed", []byte("another secret")) })
+		if !bytes.Equal(d.Final("rss", nil), before.Final("rss", nil)) {
+			t.Fatal("rejected Absorb changed the engine")
+		}
+	}
+}
+
 func TestDuplexRefusesLongInput(t *testing.T) {
 	operations := []struct {
 		name string
@@ -305,9 +323,13 @@ func TestDuplexRatchetSecretTrackingAndNumbering(t *testing.T) {
 	if !next.holdsSecret || len(trace.Calls) != 2 || *trace.Calls[0].Ratchet != 1 {
 		t.Fatal("empty shs_ must count as secret; Ratchet numbering must include public Ratchet")
 	}
-	for _, tag := range []string{"seed", "psk_"} {
+	for _, seeded := range []bool{false, true} {
 		e := p.InitDTLS()
-		e.Absorb(tag, []byte{0})
+		if seeded {
+			e = p.FromSecretDTLS([]byte{0})
+		} else {
+			e.Absorb("psk_", []byte{0})
+		}
 		clone := e.Clone()
 		clone.pending[0] ^= 1
 		if e.pending[0] == clone.pending[0] || !clone.holdsSecret || clone.id == e.id {
@@ -361,6 +383,24 @@ func TestDuplexFramingValidationAndLifecycle(t *testing.T) {
 	x.RatchetN([]Output{{"cat", 32}, {"sat", 32}})
 	if trace.Calls[0].InputLen != 57 {
 		t.Fatal("Ratchet added an extra descriptor or omitted multi-output framing")
+	}
+}
+
+func TestDuplexRatchetRejectsDrv(t *testing.T) {
+	for _, outputs := range [][]Output{
+		{{"drv", 64}}, {{"rbk", 64}, {"drv", 64}}, {{"drv", 64}, {"rbk", 64}},
+	} {
+		d := newDuplexProfile(newDuplexTrace()).FromSecret([]byte{42})
+		before := append([]byte(nil), d.pending...)
+		duplexMustPanic(t, func() { d.RatchetN(outputs) })
+		if d.ended || !bytes.Equal(d.pending, before) || d.state != [25]uint64{} {
+			t.Fatal("rejected descriptors changed engine")
+		}
+		next, values := d.RatchetN([]Output{{"rbk", 64}})
+		if len(values) != 1 || len(values[0]) != 64 {
+			t.Fatal("valid Ratchet failed after rejection")
+		}
+		next.Destroy()
 	}
 }
 

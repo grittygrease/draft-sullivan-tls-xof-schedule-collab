@@ -110,7 +110,8 @@ FLEN = 64
 
 
 def frame(x):
-    assert len(x) <= 0xFFFF
+    if len(x) > 0xFFFF:
+        raise ValueError("input exceeds frame capacity")
     return len(x).to_bytes(2, "big") + x
 
 
@@ -197,7 +198,7 @@ def clone(d):
 
 def absorb(d, tag, v):
     seq = _sequence(d)
-    if tag not in (b"psk_", b"shs_", b"seed", b"th__", b"ctx_"):
+    if tag not in (b"psk_", b"shs_", b"th__", b"ctx_"):
         raise ValueError("invalid Absorb tag")
     d["input"] = seq + frame(tag) + frame(v)
     return d
@@ -205,6 +206,8 @@ def absorb(d, tag, v):
 
 def derive(p, d, label, context=None, l=SECRET_LEN):
     seq = _sequence(d)
+    if label not in REGISTERED_LABELS:
+        raise ValueError("invalid output label")
     if not 1 <= l <= 65535:
         raise ValueError("invalid output length")
     if context:
@@ -397,7 +400,7 @@ def emit_vector_schedule(p, output=None):
     if p.residue is not None:
         out("residue H->T", p.residue(t))
     c_ap, s_ap, exporter_secret = t.derive_n([(b"cat", 64), (b"sat", 64), (b"exs", 64)], th_sf)
-    resumption_secret = t.derive(b"rss", th_cf)
+    resumption_secret = t.final(b"rss", th_cf)
     del t
     out("c_ap_traffic", c_ap)
     out("s_ap_traffic", s_ap)
@@ -591,11 +594,12 @@ def main(argv=None):
     # TLS13_TURBOSHAKE256 block's names and stated inputs. TranscriptHash
     # stays TLS13_TURBOSHAKE256's, since it is not the dec engine.
     print("\n================ DUPLEX ================")
+    trace = duplex.Trace() if args.duplex_trace else None
     duplex.emit_duplex(TURBOSHAKE256.th,
-                       lambda name, v: print(f"{name + ':':<34} {v.hex()}"))
+                       lambda name, v: print(f"{name + ':':<34} {v.hex()}"), trace)
     if args.duplex_trace:
         with open(args.duplex_trace, "w") as f:
-            json.dump(duplex.duplex_trace(TURBOSHAKE256.th), f, indent=1)
+            json.dump(duplex.duplex_trace(TURBOSHAKE256.th, trace), f, indent=1)
             f.write("\n")
 
 

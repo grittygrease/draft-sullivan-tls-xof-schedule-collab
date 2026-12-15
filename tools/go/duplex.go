@@ -90,7 +90,9 @@ func (p *duplexProfile) fromSecretLabel(secret []byte, label string) *Duplex {
 		panic("duplex: seed exceeds frame capacity")
 	}
 	d := p.initLabel(label)
-	d.Absorb(tagSeed, secret)
+	d.pending = frame(d.pending, []byte(tagSeed))
+	d.pending = frame(d.pending, secret)
+	d.holdsSecret = true
 	d.ctag = ctagContext
 	return d
 }
@@ -110,7 +112,7 @@ func (d *Duplex) requireLive() {
 func (d *Duplex) Absorb(tag string, value []byte) {
 	d.requireLive()
 	switch tag {
-	case "psk_", "shs_", "seed", "th__", "ctx_":
+	case "psk_", "shs_", "th__", "ctx_":
 	default:
 		panic("duplex: invalid Absorb tag")
 	}
@@ -119,7 +121,7 @@ func (d *Duplex) Absorb(tag string, value []byte) {
 	}
 	d.pending = frame(d.pending, []byte(tag))
 	d.pending = frame(d.pending, value)
-	if tag == "seed" || tag == "shs_" || tag == "psk_" && len(value) != 0 {
+	if tag == "shs_" || tag == "psk_" && len(value) != 0 {
 		d.holdsSecret = true
 	}
 }
@@ -319,6 +321,11 @@ func (d *Duplex) RatchetN(outputs []Output) (*Duplex, [][]byte) {
 // old engine's number; the successor is allocated only after closing.
 func (d *Duplex) ratchet(outputs []Output) (*Duplex, [][]byte) {
 	d.requireLive()
+	for _, o := range outputs {
+		if o.Label == "drv" {
+			panic("duplex: Ratchet output label drv is reserved")
+		}
+	}
 	var input []byte
 	total := 0
 	if len(outputs) != 0 {
@@ -413,8 +420,7 @@ func duplexCountWorkloads() map[string]*duplexTrace {
 		p.MAC(client[0], thSF, FLen)
 		t := h.Ratchet()
 		app := t.DeriveN([]Output{{"cat", SecretLen}, {"sat", SecretLen}, {"exs", SecretLen}}, thSF)
-		t.Derive("rss", thCF)
-		t.Destroy()
+		t.Final("rss", thCF)
 		p.FromSecret(app[0]).FinalN([]Output{{"upd", SecretLen}, {"key", 28}}, nil)
 		p.FromSecret(app[1]).FinalN([]Output{{"upd", SecretLen}, {"key", 28}}, nil)
 		workloads[w.name] = trace

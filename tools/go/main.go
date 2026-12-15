@@ -189,8 +189,7 @@ func emitVectorSchedule[E vectorEngine[E]](p vectorProfile[E]) {
 	}
 	app := tt.DeriveN([]Output{{"cat", SecretLen}, {"sat", SecretLen}, {"exs", SecretLen}}, thSF)
 	cApTraffic, sApTraffic, exporterSecret := app[0], app[1], app[2]
-	resumptionSecret := tt.Derive("rss", thCF)
-	tt.Destroy()
+	resumptionSecret := tt.Final("rss", thCF)
 	out("c_ap_traffic", cApTraffic)
 	out("s_ap_traffic", sApTraffic)
 	out("exporter_secret", exporterSecret)
