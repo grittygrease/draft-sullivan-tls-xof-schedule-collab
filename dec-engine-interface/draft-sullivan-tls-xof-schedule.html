@@ -33,17 +33,17 @@ the reduced-round TurboSHAKE256.  This document updates RFC 9147, RFC
 <!-- Generator version information:
   xml2rfc 3.35.0
     Python 3.14.10
-    ConfigArgParse 1.10.1
+    ConfigArgParse 1.10.2
     google-i18n-address 3.1.1
     intervaltree 3.2.1
     Jinja2 3.1.6
-    lxml 6.1.1
+    lxml 6.2.1
     natsort 8.4.0
-    platformdirs 4.14.7
+    platformdirs 4.14.9
     pycountry 24.6.1
-    PyYAML 6.0.3
-    requests 2.33.1
-    wcwidth 0.9.4
+    PyYAML 6.0.4
+    requests 2.34.2
+    wcwidth 0.9.6
 -->
 <link href="draft-sullivan-tls-xof-schedule.xml" rel="alternate" type="application/rfc+xml">
 <link href="#copyright" rel="license">
@@ -1063,7 +1063,7 @@ svg {
 </tr></thead>
 <tfoot><tr>
 <td class="left">Sullivan, et al.</td>
-<td class="center">Expires 7 June 2027</td>
+<td class="center">Expires 19 June 2027</td>
 <td class="right">[Page]</td>
 </tr></tfoot>
 </table>
@@ -1079,12 +1079,12 @@ svg {
 <a href="https://www.rfc-editor.org/rfc/rfc9147" class="eref">9147</a>, <a href="https://www.rfc-editor.org/rfc/rfc9258" class="eref">9258</a>, <a href="https://www.rfc-editor.org/rfc/rfc9261" class="eref">9261</a>, <a href="https://www.rfc-editor.org/rfc/rfc9849" class="eref">9849</a> (if approved)</dd>
 <dt class="label-published">Published:</dt>
 <dd class="published">
-<time datetime="2026-12-04" class="published">4 December 2026</time>
+<time datetime="2026-12-16" class="published">16 December 2026</time>
     </dd>
 <dt class="label-intended-status">Intended Status:</dt>
 <dd class="intended-status">Standards Track</dd>
 <dt class="label-expires">Expires:</dt>
-<dd class="expires"><time datetime="2027-06-07">7 June 2027</time></dd>
+<dd class="expires"><time datetime="2027-06-19">19 June 2027</time></dd>
 <dt class="label-authors">Authors:</dt>
 <dd class="authors">
 <div class="author">
@@ -1145,7 +1145,7 @@ the reduced-round TurboSHAKE256.  This document updates RFC 9147, RFC
         time. It is inappropriate to use Internet-Drafts as reference
         material or to cite them other than as "work in progress."<a href="#section-boilerplate.1-3" class="pilcrow">¶</a></p>
 <p id="section-boilerplate.1-4">
-        This Internet-Draft will expire on 7 June 2027.<a href="#section-boilerplate.1-4" class="pilcrow">¶</a></p>
+        This Internet-Draft will expire on 19 June 2027.<a href="#section-boilerplate.1-4" class="pilcrow">¶</a></p>
 </section>
 </div>
 <div id="copyright">
@@ -2947,7 +2947,7 @@ T = Ratchet(H)
     DeriveN(T, [("cat", SecretLen),
                 ("sat", SecretLen),
                 ("exs", SecretLen)], TH_SF)
-resumption_secret = Derive(T, "rss", TH_CF)
+resumption_secret = Final(T, "rss", TH_CF)
 # T destroyed
 </pre><a href="#section-7.4-2" class="pilcrow">¶</a>
 </div>
@@ -3592,9 +3592,9 @@ under-specified, not inheriting.<a href="#section-14.2-3" class="pilcrow">¶</a>
 <p id="section-14.3-1">IANA is requested to create a registry named "TLS XOF Key Schedule
 Labels" in the "Transport Layer Security (TLS) Parameters" registry
 group.  Each entry names one output of Derive or Final, or one
-descriptor of DeriveN, FinalN, or a Ratchet (<a href="#expand-op" class="auto internal xref">Section 5.1</a>).  A DeriveN
-or FinalN call has no registered label of its own.  Its outputs each
-carry their registered label.  A label is exactly 3 octets of ASCII
+descriptor of DeriveN, FinalN, or a Ratchet (<a href="#dec-interface" class="auto internal xref">Section 7.1</a>).  A
+DeriveN or FinalN call has no registered label of its own.  Its outputs
+each carry their registered label.  A label is exactly 3 octets of ASCII
 (<a href="#labels" class="auto internal xref">Section 7.2</a>), and no two entries have the same label.  The 4-octet tags
 and schedule_label of this document are not labels and are not
 registered.  In particular, "outs" is a fixed terminal marker, not a
@@ -4541,9 +4541,9 @@ and the figure labels the dec engine side generically.
                 <text x="240" y="788">TH_SF</text>
                 <text x="112" y="804">=</text>
                 <text x="184" y="804">exporter_secret</text>
-                <text x="392" y="804">Derive(T,</text>
-                <text x="460" y="804">"rss",</text>
-                <text x="516" y="804">TH_CF)</text>
+                <text x="388" y="804">Final(T,</text>
+                <text x="452" y="804">"rss",</text>
+                <text x="508" y="804">TH_CF)</text>
                 <text x="124" y="820">"res</text>
                 <text x="176" y="820">master"</text>
                 <text x="240" y="820">TH_CF</text>
@@ -4711,7 +4711,7 @@ over the same messages.<a href="#appendix-A.1-2" class="pilcrow">¶</a></p>
             </tr>
             <tr>
               <td class="text-left" rowspan="1" colspan="1">resumption_secret</td>
-              <td class="text-left" rowspan="1" colspan="1">1 (Derive)</td>
+              <td class="text-left" rowspan="1" colspan="1">1 (Final)</td>
               <td class="text-left" rowspan="1" colspan="1">1 (Derive-Secret)</td>
             </tr>
             <tr>
@@ -5806,7 +5806,11 @@ its qualifications.<a href="#appendix-E.3-4" class="pilcrow">¶</a></p>
 <p id="appendix-E.4-1"><a href="#duplex-count-table" class="auto internal xref">Table 10</a> counts the Keccak-p[1600,12] calls of this
 instantiation, with every Derive and Final on the duplex.  The workloads
 use a 64-octet PSK when present and a 32-octet shared secret, or two for
-the hybrid.<a href="#appendix-E.4-1" class="pilcrow">¶</a></p>
+the hybrid.  The TLS13_TURBOSHAKE256 column counts an implementation
+that absorbs each engine's input once for all the calls made from it
+(<a href="#permutation-method" class="auto internal xref">Appendix B</a>).  In the hybrid row, H has absorbed 160 octets,
+more than one 136-octet block.  That row's count is therefore one below
+the sum of the standalone costs.<a href="#appendix-E.4-1" class="pilcrow">¶</a></p>
 <span id="name-keccak-p160012-calls-per-ha"></span><div id="duplex-count-table">
 <table class="center" id="table-10">
           <caption>
@@ -5839,7 +5843,7 @@ the hybrid.<a href="#appendix-E.4-1" class="pilcrow">¶</a></p>
             <tr>
               <td class="text-left" rowspan="1" colspan="1">Hybrid with a PSK and 0-RTT</td>
               <td class="text-left" rowspan="1" colspan="1">23</td>
-              <td class="text-left" rowspan="1" colspan="1">25</td>
+              <td class="text-left" rowspan="1" colspan="1">24</td>
             </tr>
           </tbody>
         </table>
@@ -5851,8 +5855,8 @@ the same in both.  The Ratchet calls add one permutation at the binder
 Ratchet, whose release call is the first of its two, and two at the
 handshake Ratchet.  For these workloads, the duplex instantiation
 therefore costs the same as the XOF instantiation with a PSK and a
-single shared secret.  In them, without a PSK or with a hybrid key
-exchange, it saves two permutations.<a href="#appendix-E.4-3" class="pilcrow">¶</a></p>
+single shared secret.  In them, it saves two permutations without a PSK
+and one with a hybrid key exchange.<a href="#appendix-E.4-3" class="pilcrow">¶</a></p>
 <p id="appendix-E.4-4">The other cost is FlightDeck's keyless form, which <span>[<a href="#DMV26" class="cite xref">DMV26</a>]</span> describes
 only in its closing paragraph.<a href="#appendix-E.4-4" class="pilcrow">¶</a></p>
 </section>
@@ -5872,7 +5876,7 @@ and the XOF instantiation's residues have no counterpart.
 ImportedIdentity keeps TLS13_TURBOSHAKE256's target_kdf, 0x0100.<a href="#appendix-E.5-1" class="pilcrow">¶</a></p>
 <p id="appendix-E.5-2">A duplex Derive continues its engine, so values derived on one engine
 depend on the order of its calls.  The vectors make each stage engine's
-calls in the order of the key schedule listing (<a href="#dec-schedule" class="auto internal xref">Section 7</a>), and
+calls in the order of the key schedule listing (<a href="#key-schedule" class="auto internal xref">Section 7.4</a>), and
 take a value that shares an engine with another call from a Clone.<a href="#appendix-E.5-2" class="pilcrow">¶</a></p>
 <div class="alignLeft art-text artwork" id="appendix-E.5-3">
 <pre>
@@ -5980,8 +5984,8 @@ exporter_secret:
   1490be6dcd7cf9991c4eec4de979325c915d3500f02aef6da1878b281037522a
   e27febf094b5efeb7c27afc3e8fc802b0552d66e10bbdf4e46e342c91b0f6556
 resumption_secret:
-  a5f816bfb0cc2e7687ab33bea7ca5f6ea99c22b11db1908ac8ccdacfbd4f6aaa
-  b4a8762f802c426f96856c6fcaa0cd2e5eebbd6ff7302f559cdde4d130dd0024
+  1deca33fd19070fcd6657cca31d6adb548d66b47334c4f05b12a57d290aaee7f
+  7830235d9aab35639e9fe5193049282354c383aff5f6c0685844f6eb5a914498
 
 # Record keys (Nk=16, Nn=12 of TLS_AES_128_GCM)
 key_block:
@@ -6015,11 +6019,11 @@ server_app_traffic_secret_2 (lookahead):
 
 # Resumption
 resumption_psk (nonce):
-  e4491e0ccad480acde03533f1997dfc1cfcf56506fd28ce862e0326d55d05934
-  4019fffccde61e9e9f0aaba11f885c4cac8d64a6e710ad4ea9d29ee2c2bd2275
+  a05a037f4927c782638b9ca77dd15c0d6693cc1af168ed064e489a5a7a07c028
+  c84708765aded97470ce03212e601fe7dd3fa3cb07dc5af65f4b7309fb52958d
 resumption_psk (empty nonce):
-  c86fc1a69d2317a010135f00f720774116f764cc3cb3f1c78910ebc683aa6873
-  7bc1cf1a0d84b3f5de21d95755a8d590fc4eafb5c9dd95ceb4afc628f1b6f40b
+  367ddca3fc29fdeec0c55dd6f4f9c0413ba90332d2d45f97396d444f08ff9f8e
+  af991c1718fc746bf6ea9bfb1ccc32757d4921950eb3752f3dbe42b0227cf14f
 
 # Exporters
 exporter_label_secret:

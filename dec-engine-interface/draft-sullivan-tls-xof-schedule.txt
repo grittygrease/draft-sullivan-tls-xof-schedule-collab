@@ -6,9 +6,9 @@ TLS                                                          N. Sullivan
 Internet-Draft                               Cryptography Consulting LLC
 Updates: 9147, 9258, 9261, 9849 (if approved)             M. O. Saarinen
 Intended status: Standards Track             Tampere University, Finland
-Expires: 7 June 2027                                       G. Van Assche
+Expires: 19 June 2027                                      G. Van Assche
                                              STMicroelectronics, Belgium
-                                                         4 December 2026
+                                                        16 December 2026
 
 
                   XOF-based key schedules for TLS 1.3
@@ -53,7 +53,7 @@ Status of This Memo
    time.  It is inappropriate to use Internet-Drafts as reference
    material or to cite them other than as "work in progress."
 
-   This Internet-Draft will expire on 7 June 2027.
+   This Internet-Draft will expire on 19 June 2027.
 
 Copyright Notice
 
@@ -1354,7 +1354,7 @@ D = Init(secret)
        DeriveN(T, [("cat", SecretLen),
                    ("sat", SecretLen),
                    ("exs", SecretLen)], TH_SF)
-   resumption_secret = Derive(T, "rss", TH_CF)
+   resumption_secret = Final(T, "rss", TH_CF)
    # T destroyed
 
    With a PSK, both peers MUST use the Ratchet that carries binder_key
@@ -1893,7 +1893,7 @@ D = Init(secret)
    IANA is requested to create a registry named "TLS XOF Key Schedule
    Labels" in the "Transport Layer Security (TLS) Parameters" registry
    group.  Each entry names one output of Derive or Final, or one
-   descriptor of DeriveN, FinalN, or a Ratchet (Section 5.1).  A DeriveN
+   descriptor of DeriveN, FinalN, or a Ratchet (Section 7.1).  A DeriveN
    or FinalN call has no registered label of its own.  Its outputs each
    carry their registered label.  A label is exactly 3 octets of ASCII
    (Section 7.2), and no two entries have the same label.  The 4-octet
@@ -2536,7 +2536,7 @@ Appendix A.  Comparison with TLS 1.3
           +-> "s ap traffic"  TH_SF        +-> s_ap_traffic
           |   = s_ap_traffic               +-> exporter_secret
           +-> "exp master"  TH_SF          |
-          |   = exporter_secret            | Derive(T, "rss", TH_CF)
+          |   = exporter_secret            | Final(T, "rss", TH_CF)
           +-> "res master"  TH_CF          +-> resumption_secret
           |   = resumption_secret          |
 
@@ -2640,8 +2640,8 @@ A.1.  Invocation Count
     | exporter_secret                     |0        | 1 (Derive-      |
     |                                     |(shared) | Secret)         |
     +-------------------------------------+---------+-----------------+
-    | resumption_secret                   |1        | 1 (Derive-      |
-    |                                     |(Derive) | Secret)         |
+    | resumption_secret                   |1 (Final)| 1 (Derive-      |
+    |                                     |         | Secret)         |
     +-------------------------------------+---------+-----------------+
     | client ap traffic key + iv (gen 0)  |1        | 2 (Expand-      |
     |                                     |(FinalN) | Label)          |
@@ -3599,7 +3599,11 @@ E.4.  Cost
    Table 10 counts the Keccak-p[1600,12] calls of this instantiation,
    with every Derive and Final on the duplex.  The workloads use a
    64-octet PSK when present and a 32-octet shared secret, or two for
-   the hybrid.
+   the hybrid.  The TLS13_TURBOSHAKE256 column counts an implementation
+   that absorbs each engine's input once for all the calls made from it
+   (Appendix B).  In the hybrid row, H has absorbed 160 octets, more
+   than one 136-octet block.  That row's count is therefore one below
+   the sum of the standalone costs.
 
       +==============================+========+=====================+
       | Handshake                    | Duplex | TLS13_TURBOSHAKE256 |
@@ -3610,7 +3614,7 @@ E.4.  Cost
       +------------------------------+--------+---------------------+
       | No PSK                       | 15     | 17                  |
       +------------------------------+--------+---------------------+
-      | Hybrid with a PSK and 0-RTT  | 23     | 25                  |
+      | Hybrid with a PSK and 0-RTT  | 23     | 24                  |
       +------------------------------+--------+---------------------+
 
               Table 10: Keccak-p[1600,12] Calls per Handshake
@@ -3622,9 +3626,9 @@ E.4.  Cost
    permutation at the binder Ratchet, whose release call is the first of
    its two, and two at the handshake Ratchet.  For these workloads, the
    duplex instantiation therefore costs the same as the XOF
-   instantiation with a PSK and a single shared secret.  In them,
-   without a PSK or with a hybrid key exchange, it saves two
-   permutations.
+   instantiation with a PSK and a single shared secret.  In them, it
+   saves two permutations without a PSK and one with a hybrid key
+   exchange.
 
    The other cost is FlightDeck's keyless form, which [DMV26] describes
    only in its closing paragraph.
@@ -3642,9 +3646,9 @@ E.5.  Test Vectors
 
    A duplex Derive continues its engine, so values derived on one engine
    depend on the order of its calls.  The vectors make each stage
-   engine's calls in the order of the key schedule listing (Section 7),
-   and take a value that shares an engine with another call from a
-   Clone.
+   engine's calls in the order of the key schedule listing
+   (Section 7.4), and take a value that shares an engine with another
+   call from a Clone.
 
    # TranscriptHash of the stated inputs (also TranscriptHash vectors)
    TranscriptHash("psk"):
@@ -3750,8 +3754,8 @@ E.5.  Test Vectors
      1490be6dcd7cf9991c4eec4de979325c915d3500f02aef6da1878b281037522a
      e27febf094b5efeb7c27afc3e8fc802b0552d66e10bbdf4e46e342c91b0f6556
    resumption_secret:
-     a5f816bfb0cc2e7687ab33bea7ca5f6ea99c22b11db1908ac8ccdacfbd4f6aaa
-     b4a8762f802c426f96856c6fcaa0cd2e5eebbd6ff7302f559cdde4d130dd0024
+     1deca33fd19070fcd6657cca31d6adb548d66b47334c4f05b12a57d290aaee7f
+     7830235d9aab35639e9fe5193049282354c383aff5f6c0685844f6eb5a914498
 
    # Record keys (Nk=16, Nn=12 of TLS_AES_128_GCM)
    key_block:
@@ -3785,11 +3789,11 @@ E.5.  Test Vectors
 
    # Resumption
    resumption_psk (nonce):
-     e4491e0ccad480acde03533f1997dfc1cfcf56506fd28ce862e0326d55d05934
-     4019fffccde61e9e9f0aaba11f885c4cac8d64a6e710ad4ea9d29ee2c2bd2275
+     a05a037f4927c782638b9ca77dd15c0d6693cc1af168ed064e489a5a7a07c028
+     c84708765aded97470ce03212e601fe7dd3fa3cb07dc5af65f4b7309fb52958d
    resumption_psk (empty nonce):
-     c86fc1a69d2317a010135f00f720774116f764cc3cb3f1c78910ebc683aa6873
-     7bc1cf1a0d84b3f5de21d95755a8d590fc4eafb5c9dd95ceb4afc628f1b6f40b
+     367ddca3fc29fdeec0c55dd6f4f9c0413ba90332d2d45f97396d444f08ff9f8e
+     af991c1718fc746bf6ea9bfb1ccc32757d4921950eb3752f3dbe42b0227cf14f
 
    # Exporters
    exporter_label_secret:
