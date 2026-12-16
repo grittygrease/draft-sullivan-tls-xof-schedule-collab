@@ -33,6 +33,39 @@ jobs:
       if: steps.stack.outputs.cache-hit != 'true'
       run: GOROOT_BOOTSTRAP="$(go env GOROOT)" STOCK_GO="$(command -v go)" bash tools/stack/setup.sh
 
+    - name: "Check patch against pristine Go source"
+      timeout-minutes: 1
+      run: |
+        mkdir -p .stack/tmp
+        pristine=$(mktemp -d "$GITHUB_WORKSPACE/.stack/tmp/ci-pristine.XXXXXX")
+        trap 'rm -rf "$pristine"' EXIT
+        tar -xzf .stack/go1.26.4.src.tar.gz --strip-components=1 -C "$pristine"
+        git -C "$pristine" init -q
+        git -C "$pristine" apply --check "$GITHUB_WORKSPACE/tools/stack/go1.26.4-xof.patch"
+
+    - name: "Go generator tests"
+      timeout-minutes: 1
+      working-directory: tools/go
+      run: go test ./...
+
+    - name: "Python tests"
+      timeout-minutes: 4
+      run: |
+        python3 -m pip install pytest
+        python3 -m pytest -q tools/pyverify tools/test_*.py
+
+    - name: "Patched Go schedule and TLS tests"
+      timeout-minutes: 6
+      run: |
+        mkdir -p .stack/tmp/ci-tmp
+        export GOCACHE="$GITHUB_WORKSPACE/.stack/gocache"
+        export GOMODCACHE="$GITHUB_WORKSPACE/.stack/modcache"
+        export GOTMPDIR="$GITHUB_WORKSPACE/.stack/tmp/ci-tmp" TMPDIR="$GITHUB_WORKSPACE/.stack/tmp/ci-tmp"
+        export GOFLAGS=-modcacherw GOENV=off GOTOOLCHAIN=local GOPROXY=off
+        export CARGO_HOME="$GITHUB_WORKSPACE/.stack/cargo-home" CARGO_TARGET_DIR="$GITHUB_WORKSPACE/.stack/cargo-target"
+        env -u GOROOT .stack/go/bin/go test crypto/tls/internal/tls13dec crypto/tls \
+          -count=1 -timeout=5m
+
     - name: "vectors-check"
       run: python3 tools/vectors_check.py
 

@@ -9,10 +9,9 @@
 // This package was written from the draft text alone.
 //
 // A deck is a running sequence of framed inputs. The profile's DF is the
-// XOF over that sequence. Five operations drive the schedule: Init,
-// Absorb, Derive, DeriveN and Ratchet. A terminal is one DF call over the framed
-// path, so every derived value is byte-exact and testable in isolation;
-// nothing here needs to clone an unfinalized sponge.
+// XOF over that sequence. Init, Absorb, Derive, DeriveN, Final, FinalN,
+// Clone and Ratchet drive the schedule. Each derivation is one DF call
+// over the framed path; Clone copies that path for an independent branch.
 package main
 
 import "encoding/binary"
@@ -101,14 +100,14 @@ type Profile struct {
 const macLabel = "mac"
 
 // MAC computes every tag in the draft: the PSK binder and both Finished
-// values. It is a Derive over a deck seeded with the key, under the
+// values. It is a Final over a deck seeded with the key, under the
 // label "mac", with the message as its context:
 //
-//	MAC(key, message, L) = Derive(Init(key), "mac", message, L)
+//	MAC(key, message, L) = Final(Init(key), "mac", message, L)
 //
 // so it runs on the profile's DF like every other derivation.
 func (p *Profile) MAC(key, message []byte, l int) []byte {
-	return p.FromSecret(key).Expand(macLabel, message, l)
+	return p.FromSecret(key).Final(macLabel, message, l)
 }
 
 // TranscriptHash returns the profile's unkeyed 64-octet hash of x.
@@ -125,6 +124,8 @@ type Deck struct {
 	p     *Profile
 	label string // schedule_label, carried across a Ratchet
 	seq   []byte
+	ctag  string // fixed by stage versus retained-secret origin
+	ended bool
 }
 
 // Init starts a deck by framing schedule_label. Every deck is Init'd the
@@ -135,21 +136,23 @@ func (p *Profile) Init() *Deck { return p.initLabel(scheduleLabel) }
 func (p *Profile) InitDTLS() *Deck { return p.initLabel(dtlsScheduleLabel) }
 
 func (p *Profile) initLabel(label string) *Deck {
-	return &Deck{p: p, label: label, seq: frame(nil, []byte(label))}
+	return &Deck{p: p, label: label, seq: frame(nil, []byte(label)), ctag: ctagTranscript}
 }
 
 // FromSecret returns a deck seeded with a retained octet-string secret:
 // an Init, then frame("seed") || frame(secret), the same way a ratchet
 // seeds the next stage with its residue. Values keyed by a retained
-// secret are Derived from this deck under the "ctx_" tag.
+// secret use Final or FinalN under the "ctx_" tag.
 func (p *Profile) FromSecret(secret []byte) *Deck {
 	d := p.Init()
 	d.seed(secret)
+	d.ctag = ctagContext
 	return d
 }
 
 // seed frames a seed under its tag: frame("seed") || frame(secret).
 func (d *Deck) seed(secret []byte) {
+	d.requireLive()
 	d.seq = frame(d.seq, []byte(tagSeed))
 	d.seq = frame(d.seq, secret)
 }
@@ -158,6 +161,7 @@ func (d *Deck) seed(secret []byte) {
 func (p *Profile) FromSecretDTLS(secret []byte) *Deck {
 	d := p.InitDTLS()
 	d.seed(secret)
+	d.ctag = ctagContext
 	return d
 }
 
@@ -168,6 +172,7 @@ func (p *Profile) FromSecretDTLS(secret []byte) *Deck {
 // It is the role HKDF-Extract's mixing step plays in RFC 9846. Absorb
 // produces no output.
 func (d *Deck) Absorb(tag string, v []byte) {
+	d.requireLive()
 	switch tag {
 	case "psk_", "shs_", "th__", "ctx_":
 	default:
@@ -185,42 +190,50 @@ type Output struct {
 	Length int
 }
 
-// DeriveN binds all descriptors before one XOF call and partitions its
-// output in descriptor order. Empty contexts are omitted. The parent
-// deck is unchanged. Each result owns its storage independently.
-func (d *Deck) DeriveN(outputs []Output, ctag string, context []byte) [][]byte {
-	if len(outputs) < 2 || len(outputs) > maxFrame {
-		panic("tls13deck: descriptor count out of range")
+func validateOutputs(outputs []Output, minimum int, prefix string) int {
+	if len(outputs) < minimum || len(outputs) > maxFrame {
+		panic(prefix + ": descriptor count out of range")
 	}
 	seen := make(map[string]bool, len(outputs))
 	total := 0
 	for _, o := range outputs {
-		switch o.Label {
-		case "ebk", "ibk", "rbk", "drv", "cet", "ees", "cht", "sht", "cat", "sat", "exs", "rss", "fin", "mac", "key", "upd", "rsp", "exl", "exp", "ipk", "eca", "hca", "snk":
-		default:
-			panic("tls13deck: unregistered output label")
-		}
+		checkLabel(o.Label)
 		if seen[o.Label] || o.Length < 1 || o.Length > maxFrame-total {
-			panic("tls13deck: invalid descriptor length, sum, or duplicate")
+			panic(prefix + ": invalid descriptor length, sum, or duplicate")
 		}
 		seen[o.Label] = true
 		total += o.Length
 	}
-	seq := append([]byte(nil), d.seq...)
-	if len(context) != 0 {
-		if ctag != ctagTranscript && ctag != ctagContext {
-			panic("tls13deck: invalid context tag")
-		}
-		seq = frame(seq, []byte(ctag))
-		seq = frame(seq, context)
-	}
+	return total
+}
+
+func singleTail(seq []byte, label string, length int) []byte {
+	seq = frame(seq, []byte(label))
+	seq = frame(seq, []byte(tagOut))
+	return frame(seq, uint16be(length))
+}
+
+func multiTail(seq []byte, outputs []Output) []byte {
 	seq = frame(seq, []byte("outs"))
 	seq = frame(seq, uint16be(len(outputs)))
 	for _, o := range outputs {
-		seq = frame(seq, []byte(o.Label))
-		seq = frame(seq, []byte(tagOut))
-		seq = frame(seq, uint16be(o.Length))
+		seq = singleTail(seq, o.Label, o.Length)
 	}
+	return seq
+}
+
+// DeriveN binds all descriptors before one XOF call and partitions its
+// output in descriptor order. Empty contexts are omitted. The parent
+// deck is unchanged. Each result owns its storage independently.
+func (d *Deck) DeriveN(outputs []Output, context []byte) [][]byte {
+	d.requireLive()
+	total := validateOutputs(outputs, 2, "tls13deck")
+	seq := append([]byte(nil), d.seq...)
+	if len(context) != 0 {
+		seq = frame(seq, []byte(d.ctag))
+		seq = frame(seq, context)
+	}
+	seq = multiTail(seq, outputs)
 	z := d.p.df(seq, total)
 	result := make([][]byte, len(outputs))
 	offset := 0
@@ -232,83 +245,115 @@ func (d *Deck) DeriveN(outputs []Output, ctag string, context []byte) [][]byte {
 	return result
 }
 
-// context tags. The context of a Derive is a transcript checkpoint
-// under "th" at a stage leaf, an expansion context under "context" for
-// a retained secret, or absent.
+// The context tag is fixed by the engine's origin. Ratchet successors
+// remain stages even though their Init absorbs a seed.
 const (
 	ctagTranscript = "th__"
 	ctagContext    = "ctx_"
 )
 
-// derive is the Derive operation:
-//
-//	out = DF(D [ || frame(ctag) || frame(context) ]
-//	           || frame(label)
-//	           || frame("out") || frame(uint16(L)), L)
-//
-// D is cloned, not consumed: the deck is left unchanged, so one deck
-// yields all of a stage's leaves. A nil or empty context omits both
-// framed items.
-func (d *Deck) derive(label, ctag string, context []byte, l int) []byte {
-	if l < 0 || l > maxFrame {
+func checkLabel(label string) {
+	switch label {
+	case "ebk", "ibk", "rbk", "drv", "cet", "ees", "cht", "sht", "cat", "sat", "exs", "rss", "fin", "mac", "key", "upd", "rsp", "exl", "exp", "ipk", "eca", "hca", "snk":
+	default:
+		panic("tls13deck: unregistered output label")
+	}
+}
+
+// Derive appends the optional context and single-output tail to a copy
+// of the framed path, leaving the engine unchanged. The default output
+// length is SecretLen; nil and empty contexts both omit the context.
+func (d *Deck) Derive(label string, context []byte, lengths ...int) []byte {
+	d.requireLive()
+	l := SecretLen
+	if len(lengths) > 1 {
+		panic("tls13deck: at most one output length is allowed")
+	}
+	if len(lengths) == 1 {
+		l = lengths[0]
+	}
+	if l < 1 || l > maxFrame {
 		panic("tls13deck: output length out of range")
 	}
-	// Clone by copying the framed path; the deck is not consumed.
+	checkLabel(label)
 	seq := make([]byte, len(d.seq), len(d.seq)+len(context)+len(label)+32)
 	copy(seq, d.seq)
 	if len(context) > 0 {
-		seq = frame(seq, []byte(ctag))
+		seq = frame(seq, []byte(d.ctag))
 		seq = frame(seq, context)
 	}
-	seq = frame(seq, []byte(label))
-	seq = frame(seq, []byte(tagOut))
-	seq = frame(seq, uint16be(l))
+	seq = singleTail(seq, label, l)
 	return d.p.df(seq, l)
 }
 
-// DeriveSecret derives a stage leaf: a SecretLen-octet value bound to a
-// transcript checkpoint under the "th" tag. A nil transcript is absent,
-// as for binder_key, which takes no context.
-//
-// At a stage leaf this is exactly RFC 9846's Derive-Secret(secret,
-// label, Messages), with the deck in place of the secret.
-func (d *Deck) DeriveSecret(label string, transcript []byte) []byte {
-	return d.derive(label, ctagTranscript, transcript, SecretLen)
+// Final returns Derive's output and retires the engine.
+func (d *Deck) Final(label string, context []byte, lengths ...int) []byte {
+	out := d.Derive(label, context, lengths...)
+	d.Destroy()
+	return out
 }
 
-// Expand derives a value of explicit length from this deck under the
-// "ctx_" tag. A nil or empty context is omitted: the next framed item
-// is the label, so both produce the same input.
-//
-// This is the analogue of RFC 9846's HKDF-Expand-Label.
-func (d *Deck) Expand(label string, context []byte, l int) []byte {
-	return d.derive(label, ctagContext, context, l)
+// FinalN returns DeriveN's outputs and retires the engine.
+func (d *Deck) FinalN(outputs []Output, context []byte) [][]byte {
+	out := d.DeriveN(outputs, context)
+	d.Destroy()
+	return out
 }
 
-// Ratchet crosses a stage boundary. The residue is a Derive under the
-// label "drv", the analogue of RFC 9846's Derive-Secret(., "derived", ""),
-// and the next deck is Init'd, framing schedule_label, then seeded with
-// that residue. The residue never leaves the schedule.
-//
-// The old deck is retired: an implementation must not Absorb into or
-// Derive from it afterward. Ratchet destroys the caller's deck to
-// enforce that, and erases the residue once it has seeded the next deck.
+// Clone copies the unfinalized engine for an independent branch.
+func (d *Deck) Clone() *Deck {
+	d.requireLive()
+	clone := *d
+	clone.seq = append([]byte(nil), d.seq...)
+	return &clone
+}
+
+// Ratchet crosses a stage boundary without carrying outputs. Its drv
+// residue seeds the next stage and never leaves this operation.
 func (d *Deck) Ratchet() *Deck {
-	residue := d.derive("drv", ctagTranscript, nil, SecretLen)
+	residue := d.Derive("drv", nil)
+	return d.ratchetResidue(residue)
+}
 
+// RatchetN is the carrying form of Ratchet. It appends the internal drv
+// descriptor, derives the augmented list once without a context, and
+// returns the next stage followed by only the requested outputs.
+func (d *Deck) RatchetN(outputs []Output) (*Deck, [][]byte) {
+	d.requireLive()
+	if len(outputs) < 1 || len(outputs) >= maxFrame {
+		panic("tls13deck: carrying Ratchet descriptor count out of range")
+	}
+	augmented := make([]Output, len(outputs)+1)
+	copy(augmented, outputs)
+	augmented[len(outputs)] = Output{"drv", SecretLen}
+	values := d.DeriveN(augmented, nil)
+	next := d.ratchetResidue(values[len(outputs)])
+	values[len(outputs)] = nil
+	return next, values[:len(outputs):len(outputs)]
+}
+
+func (d *Deck) ratchetResidue(residue []byte) *Deck {
+	d.requireLive()
 	next := d.p.initLabel(d.label)
 	next.seed(residue)
-
 	erase(residue)
 	d.Destroy()
 	return next
 }
 
-// Destroy retires a deck, erasing its accumulated sequence. A destroyed
-// deck must not be used again.
+func (d *Deck) requireLive() {
+	if d.ended || d.p == nil {
+		panic("tls13deck: operation on an ended or uninitialized engine")
+	}
+}
+
+// Destroy retires an engine, erasing its accumulated sequence. Every
+// later operation, including another Destroy, panics.
 func (d *Deck) Destroy() {
+	d.requireLive()
 	erase(d.seq)
 	d.seq = nil
+	d.ended = true
 }
 
 // erase zeroes b on a best-effort basis. In a garbage-collected runtime

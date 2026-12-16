@@ -86,18 +86,16 @@ class SharedSecretFixtureTests(unittest.TestCase):
                     ("hybrid", [a + b]),
                     ("hybrid", [b, a])]:
                 e = verify.absorb(verify.init(), b"psk_", p.th(b"psk"))
-                _, residue = verify.derive_n(
-                    p, e, [(b"rbk", 64), (b"drv", 64)])
-                h = verify.seeded(residue)
+                h, _ = verify.ratchet(p, e, [(b"rbk", 64)])
                 for component in components:
                     h = verify.absorb(h, b"shs_", component)
-                t, _ = verify.ratchet(p, h)
                 c_hs, s_hs = verify.derive_n(
-                    p, h, [(b"cht", 64), (b"sht", 64)], b"th__",
+                    p, h, [(b"cht", 64), (b"sht", 64)],
                     p.th(b"ClientHello..ServerHello"))
+                t = verify.ratchet(p, h)
                 c_ap, _, _ = verify.derive_n(
                     p, t, [(b"cat", 64), (b"sat", 64), (b"exs", 64)],
-                    b"th__", p.th(b"ClientHello..server Finished"))
+                    p.th(b"ClientHello..server Finished"))
                 different = {"c_hs_traffic": c_hs,
                              "s_hs_traffic": s_hs,
                              "c_ap_traffic": c_ap}

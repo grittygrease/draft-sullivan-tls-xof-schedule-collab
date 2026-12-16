@@ -26,7 +26,7 @@ const (
 	keccakRate = (1600 - 512) / 8
 
 	// domainXOF is the RFC 9861 default domain byte, used by DF and
-	// TranscriptHash, and so by MAC, which is a Derive.
+	// TranscriptHash, and so by MAC, which is a Final.
 	domainXOF byte = 0x1F
 
 	turboRounds = 12

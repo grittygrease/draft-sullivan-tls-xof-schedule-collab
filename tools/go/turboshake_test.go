@@ -65,9 +65,9 @@ func TestProfilesDifferButShareTheListing(t *testing.T) {
 	run := func(p *Profile) []byte {
 		e := p.Init()
 		e.Absorb("psk_", []byte("psk"))
-		h := e.Ratchet()
+		h, _ := e.RatchetN([]Output{{"rbk", SecretLen}})
 		h.Absorb("shs_", []byte("ss"))
-		return h.DeriveSecret("cht", th)
+		return h.DeriveN([]Output{{"cht", SecretLen}, {"sht", SecretLen}}, th)[0]
 	}
 
 	a := run(SHAKE256)

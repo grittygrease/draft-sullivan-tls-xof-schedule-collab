@@ -15,8 +15,8 @@ appendix label within a profile. It needs Go 1.24 or later and Python 3.
 ## go/
 
 The deck schedule as a small Go program: framing, Init, Absorb, Derive,
-Ratchet, TranscriptHash, and the MAC, for both profiles. `go run .`
-prints every appendix value.
+DeriveN, Final, FinalN, Clone, Ratchet, TranscriptHash, and the MAC, for
+both profiles. `go run .` prints every appendix value.
 
 * SHAKE256 comes from the Go standard library (`crypto/sha3`, Go 1.24).
 * TurboSHAKE256 is not in the standard library, so `turboshake.go`

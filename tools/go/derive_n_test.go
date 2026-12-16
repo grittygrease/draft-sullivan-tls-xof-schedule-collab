@@ -20,7 +20,7 @@ func TestDeriveNFramingAndSlices(t *testing.T) {
 	}}
 	d := p.Init()
 	before := append([]byte(nil), d.seq...)
-	got := d.DeriveN([]Output{{"fin", 64}, {"key", 28}}, ctagContext, nil)
+	got := d.DeriveN([]Output{{"fin", 64}, {"key", 28}}, nil)
 	want, _ := hex.DecodeString("0006746c7331332000046f75747300020002000366696e00046f75745f0002004000036b657900046f75745f0002001c")
 	if !bytes.Equal(input, want) {
 		t.Fatalf("framing: %x", input)
@@ -31,7 +31,7 @@ func TestDeriveNFramingAndSlices(t *testing.T) {
 	if !bytes.Equal(before, d.seq) {
 		t.Fatal("parent changed")
 	}
-	d.DeriveN([]Output{{"fin", 64}, {"key", 28}}, ctagContext, []byte{})
+	d.DeriveN([]Output{{"fin", 64}, {"key", 28}}, []byte{})
 	if !bytes.Equal(input, want) {
 		t.Fatal("empty context must be omitted")
 	}
@@ -40,22 +40,22 @@ func TestDeriveNFramingAndSlices(t *testing.T) {
 func TestDeriveNBinding(t *testing.T) {
 	for _, p := range []*Profile{SHAKE256, TURBOSHAKE256} {
 		d := p.FromSecret(bytes.Repeat([]byte{42}, 64))
-		base := d.DeriveN([]Output{{"fin", 64}, {"key", 28}}, ctagContext, nil)
+		base := d.DeriveN([]Output{{"fin", 64}, {"key", 28}}, nil)
 		for _, desc := range [][]Output{
 			{{"key", 28}, {"fin", 64}},
 			{{"fin", 63}, {"key", 29}},
 			{{"upd", 64}, {"key", 28}},
 		} {
-			other := d.DeriveN(desc, ctagContext, nil)
+			other := d.DeriveN(desc, nil)
 			if bytes.Equal(base[0][:16], other[0][:16]) {
 				t.Fatal("descriptor change not bound")
 			}
 		}
-		ctx := d.DeriveN([]Output{{"fin", 64}, {"key", 28}}, ctagContext, []byte{1})
+		ctx := d.DeriveN([]Output{{"fin", 64}, {"key", 28}}, []byte{1})
 		if bytes.Equal(base[0], ctx[0]) {
 			t.Fatal("context not bound")
 		}
-		if bytes.Equal(base[0], d.Expand("fin", nil, 64)) {
+		if bytes.Equal(base[0], d.Derive("fin", nil, 64)) {
 			t.Fatal("single/multi domain collision")
 		}
 	}
@@ -75,7 +75,7 @@ func TestDeriveNRejects(t *testing.T) {
 					t.Errorf("accepted invalid descriptors: %v", desc)
 				}
 			}()
-			SHAKE256.Init().DeriveN(desc, ctagContext, nil)
+			SHAKE256.Init().DeriveN(desc, nil)
 		}()
 	}
 	defer func() {
@@ -88,7 +88,7 @@ func TestDeriveNRejects(t *testing.T) {
 
 func TestDeriveNMaximumTotal(t *testing.T) {
 	for _, p := range []*Profile{SHAKE256, TURBOSHAKE256} {
-		out := p.Init().DeriveN([]Output{{"fin", 65534}, {"key", 1}}, ctagContext, nil)
+		out := p.Init().DeriveN([]Output{{"fin", 65534}, {"key", 1}}, nil)
 		if len(out[0]) != 65534 || len(out[1]) != 1 {
 			t.Fatal("maximum total did not preserve partition")
 		}
@@ -99,7 +99,7 @@ func TestRecordBundleAlignmentAndStorage(t *testing.T) {
 	for _, nk := range []int{16, 32} {
 		for _, label := range []string{"fin", "upd"} {
 			d := SHAKE256.FromSecret(bytes.Repeat([]byte{1}, SecretLen))
-			out := d.DeriveN([]Output{{label, SecretLen}, {"key", nk + 12}}, ctagContext, nil)
+			out := d.FinalN([]Output{{label, SecretLen}, {"key", nk + 12}}, nil)
 			if SecretLen%8 != 0 || (SecretLen+nk)%8 != 0 {
 				t.Fatal("secret, key_block, or IV is not aligned")
 			}
@@ -115,13 +115,13 @@ func TestRecordBundleAlignmentAndStorage(t *testing.T) {
 func TestEmptyContextCanonicalization(t *testing.T) {
 	for _, p := range []*Profile{SHAKE256, TURBOSHAKE256} {
 		d := p.FromSecret(bytes.Repeat([]byte{7}, SecretLen))
-		absent := d.Expand("fin", nil, SecretLen)
-		empty := d.Expand("fin", []byte{}, SecretLen)
+		absent := d.Derive("fin", nil, SecretLen)
+		empty := d.Derive("fin", []byte{}, SecretLen)
 		if !bytes.Equal(absent, empty) {
 			t.Fatal("empty Derive context must equal omitted context")
 		}
 		d.Absorb("ctx_", []byte{})
-		if bytes.Equal(absent, d.Expand("fin", nil, SecretLen)) {
+		if bytes.Equal(absent, d.Derive("fin", nil, SecretLen)) {
 			t.Fatal("explicitly absorbed empty field must remain distinct")
 		}
 	}

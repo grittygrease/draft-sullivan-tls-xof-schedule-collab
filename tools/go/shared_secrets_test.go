@@ -69,20 +69,19 @@ func TestPSKOnlyAndHybridVectors(t *testing.T) {
 				t.Run(test.name, func(t *testing.T) {
 					e := p.Init()
 					e.Absorb("psk_", p.TranscriptHash([]byte("psk")))
-					binder := e.DeriveN([]Output{{"rbk", SecretLen}, {"drv", SecretLen}}, ctagTranscript, nil)
-					h := p.FromSecret(binder[1])
+					h, _ := e.RatchetN([]Output{{"rbk", SecretLen}})
 					for _, component := range test.components {
 						h.Absorb("shs_", component)
 					}
 					thSH := p.TranscriptHash([]byte("ClientHello..ServerHello"))
-					hs := h.DeriveN([]Output{{"cht", SecretLen}, {"sht", SecretLen}}, ctagTranscript, thSH)
+					hs := h.DeriveN([]Output{{"cht", SecretLen}, {"sht", SecretLen}}, thSH)
 					different := map[string][]byte{
 						"c_hs_traffic": hs[0],
 						"s_hs_traffic": hs[1],
 					}
 					app := h.Ratchet()
 					application := app.DeriveN([]Output{{"cat", SecretLen}, {"sat", SecretLen}, {"exs", SecretLen}},
-						ctagTranscript, p.TranscriptHash([]byte("ClientHello..server Finished")))
+						p.TranscriptHash([]byte("ClientHello..server Finished")))
 					different["c_ap_traffic"] = application[0]
 					app.Destroy()
 					for name, value := range different {
