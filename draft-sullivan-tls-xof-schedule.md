@@ -504,423 +504,6 @@ profile constant, Nk, Nk + Nn, or the 8 octets of an ECH confirmation,
 and each fixed DeriveN total is a sum of these.  All are far below the
 bound.
 
-# KDF Selection and PSK Compatibility {#governing-profile}
-
-The negotiated KDF governs the whole key schedule of a connection, the
-role SHA-256 or SHA-384 plays in {{Section 7.1 of RFC9846}}.  Its dec
-engine instantiation runs every derivation of the schedule
-({{dec-schedule}}).
-
-A PSK binder is computed before the server selects a cipher suite, and
-verified under the KDF the PSK is bound to.  As in {{Section 4.3.11 of
-RFC9846}}, a server MUST verify the binder of any PSK it selects.  The
-binder is keyed by a secret derived under that KDF
-({{finished-and-binder-mac}}), so a binder computed under one KDF
-verifies under another only by chance.
-
-A server MUST NOT select a PSK unless the KDF of the connection it forms
-is compatible with the KDF associated with the PSK.  Two KDFs are
-compatible only if they are the same TLS KDF Identifier.  This document
-defines no broader compatibility.  This rule is the analogue of
-{{Section 4.3.11 of RFC9846}}, which requires a resumption to share the
-PSK's hash:  under this document the KDF is the hash
-({{profile-governs}}).  A client MUST abort the handshake with an
-illegal_parameter alert if the server selects a PSK whose KDF is
-incompatible with the selected KDF, as that section requires of the
-hash.
-
-Otherwise a 1-RTT resumption follows TLS 1.3.  The selected cipher suite
-need not equal the PSK's associated cipher suite.  A resumption MAY
-change the AEAD as long as the KDFs are compatible.  The selected suite
-appears in the ServerHello and therefore in the transcript, which
-separates every handshake and application output as in TLS 1.3
-({{downgrade-resistance}}).
-
-After a HelloRetryRequest, an updated binder remains under the PSK's
-KDF.  A client SHOULD omit from its updated ClientHello any PSK whose
-KDF is incompatible with the KDF implied by the HelloRetryRequest, and
-MUST recompute binders as required by {{Section 4.3.11.2 of RFC9846}}.
-
-For 0-RTT, the server MUST require the selected cipher suite to equal
-the PSK's associated cipher suite ({{zero-rtt}}).  This is TLS 1.3's own
-0-RTT rule.
-
-A PSK that is offered but not selected contributes no secret to the
-schedule, though its identity and binder remain in the ClientHello and
-so in the transcript.  If the server does not select the client's PSK,
-both peers compute the connection's schedule as a handshake without a
-PSK:  the client discards any PSK-keyed schedule state it built for the
-binder or for early data, along with its outputs, and begins the
-schedule again with the empty PSK, applying the destruction rules of its
-KDF.
-
-Implementations MUST associate every PSK and session ticket with its KDF
-to select a compatible PSK and compute its binder.  For an imported PSK,
-this is its target_kdf ({{psk-importer}}).  Implementations MUST also
-retain the PSK's associated early-data parameters (cipher suite, ALPN,
-and early-data permission).  As in {{Section 4.3.10 of RFC9846}}, these
-are provisioned along with the key for external PSKs, including imported
-PSKs, and negotiated when the PSK was established for resumption PSKs
-and session tickets.  An imported PSK without provisioned early-data
-parameters is not eligible for early data.
-
-# Keyed Derivations {#derived-outputs}
-
-Every derivation in this document that is keyed by a retained
-octet-string secret, rather than by a live stage of a profile's
-schedule, is a dec engine rooted at that secret ({{dec-schedule}}),
-specified in {{expand-op}}.  MAC, which computes the Finished and PSK
-binder tags, is one such derivation ({{mac-op}}).  The stage schedule is
-specified in {{key-schedule}}.
-
-## Deriving from a Retained Secret {#expand-op}
-
-A value keyed by a retained octet-string secret uses Final or FinalN
-({{dec-interface}}) whose dec engine is seeded with that secret rather
-than run as a live stage trunk.  The seed is the secret itself:
-Init(secret).  Final then adds the context under the "ctx_" tag if any,
-the label, and the output length under the "out_" tag:
-
-~~~~
-D     = Init(secret)                # Init frames schedule_label, "seed"
-value = Final(D, label, [context], [L])
-
-# Alternatively, for multiple outputs:
-D = Init(secret)
-(o_1, ..., o_k) =
-    FinalN(D, [(label_1, L_1),
-               ...,
-               (label_k, L_k)], [context])
-~~~~
-
-label is a 3-octet label registered in the TLS XOF Key Schedule Labels
-registry ({{iana-labels}}), whose initial contents are the labels of
-{{labels}}, context is an octet string, and L is the output length in
-octets.  Every item is length-framed by the dec engine
-({{domain-separation}}).  FinalN binds the ordered labels and lengths
-and returns the corresponding output tuple.  As specified in
-{{dec-interface}}, an empty context is omitted rather than framed, and
-L never exceeds 65535 octets ({{schedule-profiles}}).
-Such a Final is the analogue of TLS 1.3's HKDF-Expand-Label, and
-{{labels}} gives the label each of its labels replaces in TLS 1.3 or
-DTLS 1.3.
-
-The following retained-secret derivations are instances of this shape,
-each fixing the base secret, label, context, and output length.  The
-exporter ({{exporters-generic}}) uses two such derivations, with the raw
-exporter label as the first context and the context hash as the second.
-The ECH acceptance confirmations ({{ech-generic}}) take a transcript
-hash as context, and MAC ({{mac-op}}) takes the message it
-authenticates.  Every derivation of this shape carries its context under
-the "ctx_" tag, including one whose context is itself a transcript hash.
-
-1. Early, handshake, and application record keys, together with the
-   handshake finished_key and next application traffic secret
-   ({{record-keys-generic}}, {{key-update-generic}}).  These apply
-   separately to each direction, with "key" producing write_key ||
-   write_iv.
-
-2. resumption_psk:  base secret resumption_secret, label "rsp", context
-   ticket_nonce, and length SecretLen in a single-output Final.
-
-3. ipsk ({{import-derivation}}):  base secret epsk, label "ipk", context
-   TranscriptHash(ImportedIdentity), and length SecretLen in a
-   single-output Final.
-
-## MAC {#mac-op}
-
-MAC(key, message, L) computes every tag in this document:  the PSK
-binder, both Finished values, and the Finished of an Exported
-Authenticator ({{exported-authenticators}}).  It is a Final over a dec
-engine seeded with the key ({{expand-op}}), with the label "mac" and the
-message as its context:
-
-~~~~
-MAC(key, message, L) = Final(Init(key), "mac", message, L)
-~~~~
-
-In both profiles of this document, every MAC takes a 64-octet key and a
-64-octet transcript hash.  In the XOF instantiation
-({{xof-instantiation}}), its 167-octet input to DF places both key and
-message on 8-octet boundaries ({{labels}}), with "dtls13" replacing
-"tls13 " on DTLS 1.3 connections ({{dtls}}):
-
-~~~~
-offset
-     0  0x0006 || "tls13 "    frame(schedule_label), from Init
-     8  0x0004 || "seed"      frame("seed")
-    14  0x0040 || key         frame(key), at offset 16
-    80  0x0004 || "ctx_"      frame("ctx_")
-    86  0x0040 || message     frame(message), at offset 88
-   152  0x0003 || "mac"       frame("mac"), the label
-   157  0x0004 || "out_"      frame("out_")
-   163  0x0002 || uint16(L)   frame(uint16(L))
-~~~~
-
-No other derivation of this document uses the label "mac", so a MAC
-input is never the input of another derivation ({{domain-separation}}).
-The output length is bound by the "out_" item as in every Final, so tags
-of different lengths are computed over different inputs.  MAC is the
-analogue of TLS 1.3's HMAC-based Finished and binder MACs, and like them
-it is keyed by a dedicated key that keys nothing else
-({{finished-and-binder-mac}}, {{exported-authenticators}}).  The client
-and server Finished values are computed the same way, each over a
-different key and a different message.  L never exceeds 65535 octets
-({{schedule-profiles}}).
-
-## Record Keys {#record-keys-generic}
-
-Record keys are the "key" output of {{expand-op}}.  A retained traffic
-secret suffices to re-derive its keys, as in TLS 1.3.  For early-data
-keys, derived before the ServerHello, Nk and Nn are those of the offered
-PSK's associated cipher suite.  For every other traffic secret they are
-those of selected_cipher_suite.
-
-Early record keys use the single-output encoding:
-
-~~~~
-# no context, so the third argument is the output length
-key_block = Final(Init(c_e_traffic), "key", Nk + Nn)
-write_key = key_block[0..Nk]
-write_iv  = key_block[Nk..Nk+Nn]
-~~~~
-
-Each handshake traffic secret uses a fixed FinalN call that also
-produces that sender's Finished key:
-
-~~~~
-(finished_key, key_block) =
-    FinalN(Init(hs_traffic_secret), [("fin", SecretLen),
-                                     ("key", Nk + Nn)])
-
-write_key = key_block[0..Nk]
-write_iv  = key_block[Nk..Nk+Nn]
-~~~~
-
-Every application traffic-secret generation uses a fixed FinalN call
-that also produces the next generation's secret:
-
-~~~~
-(app_traffic_secret_{N+1}, key_block_N) =
-    FinalN(Init(app_traffic_secret_N), [("upd", SecretLen),
-                                        ("key", Nk + Nn)])
-
-write_key_N = key_block_N[0..Nk]
-write_iv_N  = key_block_N[Nk..Nk+Nn]
-~~~~
-
-The application record FinalN runs even when no KeyUpdate is planned, so
-the next traffic secret exists from the start of its predecessor's
-epoch.  The next generation's record keys are derived only when its
-epoch starts.
-
-When SecretLen is a multiple of 8 (64 in both profiles of this
-document), the secret and key_block start on 64-bit boundaries,
-and the IV does too when Nk is a multiple of 8.  Each descriptor's
-length is bound into the input.  The split is unambiguous:  Nk and Nn
-are fixed by the suite, and their sum is bound into the derivation as
-the key_block output length, so Nk + Nn also changes the finished_key or
-next traffic secret derived alongside it.  The traffic secret is already
-specific to one direction and one stage, so no direction or epoch input
-is needed.  The per-record nonce construction, record format, and AEAD
-additional data are unchanged from TLS 1.3, or from DTLS 1.3 on a DTLS
-1.3 connection.
-
-## Key Update {#key-update-generic}
-
-A key update installs app_traffic_secret_{N+1}, the "upd" output already
-produced with generation N's record keys ({{record-keys-generic}}).  It
-then runs the application record FinalN again, under the installed
-secret:
-
-~~~~
-# next_secret is the "upd" slice retained from generation N
-app_traffic_secret_{N+1} = next_secret
-
-(next_secret, key_block_{N+1}) =
-    FinalN(Init(app_traffic_secret_{N+1}), [("upd", SecretLen),
-                                            ("key", Nk + Nn)])
-
-write_key_{N+1} = key_block_{N+1}[0..Nk]
-write_iv_{N+1}  = key_block_{N+1}[Nk..Nk+Nn]
-~~~~
-
-The new next_secret is app_traffic_secret_{N+2} and is retained until
-the next update.
-
-An implementation MUST NOT derive generation N+1 from anything other
-than generation N, in particular not from a retained stage accumulator
-or a counter: that rule determines the derived value and so is an
-interoperability requirement.  Each generation is also an erasure
-boundary.  In TLS, the previous secret, its keys, and any schedule state
-derived from them are destroyed once the new generation is installed,
-except for the successor secret deliberately carried across the boundary
-({{erasure-boundaries}}).  In DTLS, a receiver MUST retain the previous
-epoch's record key, IV, and sn_key ({{dtls}}), or their traffic secret,
-until it successfully decrypts a record from the new epoch ({{Section 8
-of RFC9147}}).
-
-## Finished and PSK Binder MACs {#finished-and-binder-mac}
-
-Finished and PSK binder verify_data are computed under a dedicated MAC
-key, derived from a stage or traffic secret ({{expand-op}}), rather than
-by MACing that secret directly.  This matches {{Section 4.5.3 of
-RFC9846}}:  finished_key and binder_key take the roles of TLS 1.3's
-identically named intermediates, and MAC takes the role of TLS 1.3's
-HMAC.
-
-A handshake finished_key is the "fin" output of the FinalN that derives
-that sender's handshake record keys ({{record-keys-generic}}).
-
-~~~~
-# For post-handshake authentication only:
-finished_key = Final(Init(base_key), "fin")
-
-# For every Finished:
-verify_data = MAC(finished_key, th, FLen)
-~~~~
-
-For post-handshake authentication, base_key is the sender's current
-application traffic secret from the authentication-input table of
-{{Section 4.5 of RFC9846}}.  The label is "fin", and th covers the
-Handshake Context and authentication messages that the same table gives
-for that Finished, up to but not including the Finished being computed.
-For a PSK binder, the dedicated key is derived in two steps, as TLS 1.3
-derives binder_key in Section 7.1 and then finished_key from it in
-Section 4.3.11.2, via Section 4.5.3:
-
-~~~~
-(H, binder_key) = Ratchet(E, [(binder_label, SecretLen)])
-
-finished_key = Final(Init(binder_key), "fin")
-verify_data  = MAC(finished_key, TH_CH0, FLen)
-~~~~
-
-E is the live early trunk of the schedule keyed by that PSK, before its
-ratchet ({{key-schedule}}).  The Ratchet returns binder_key alongside
-the handshake engine H, so the early trunk is the analogue of TLS 1.3's
-Early Secret from which {{Section 7.1 of RFC9846}} derives binder_key.
-binder_label is "ebk" for a non-imported external PSK, replacing "ext
-binder", "ibk" for an imported PSK, replacing "imp binder" from
-{{Section 5.2 of RFC9258}}, and "rbk" for a resumption PSK, replacing
-"res binder".
-
-The handshake dec engine depends on this Ratchet's binder label
-({{key-schedule}}), so equal non-imported external, imported, and
-resumption PSK bytes lead to different handshake-stage inputs.  Without
-a PSK the Ratchet carries no binder_key.
-
-finished_key is derived under "fin" for both a Finished and a binder,
-and the two are already separated one step up by their base secret, a
-traffic secret against binder_key.  Both finished_key and binder_key are SecretLen octets (64 octets in both
-profiles; {{turboshake-profile}}, {{shake-profile}}), matching TLS 1.3's
-use of Hash.length for the same intermediates.  Binder verification
-follows {{governing-profile}}.
-
-{{comparison}} counts every finished_key and binder_key derivation of a
-representative full handshake against the corresponding TLS 1.3
-HKDF-Expand-Label calls.
-
-Binders are computed before the ServerHello.  The early trunk binds no
-cipher suite, so the client can obtain binder_key at ClientHello time
-({{dec-schedule}}).
-
-## Exporters {#exporters-generic}
-
-Exporters use two retained-secret derivations, following the shape of
-{{Section 7.5 of RFC9846}}:
-
-~~~~
-TLS-Exporter(label, context, length):
-    exporter_label_secret = Final(Init(exporter_secret), "exl",
-                                  label, SecretLen)
-    return Final(Init(exporter_label_secret), "exp",
-                 TranscriptHash(context), length)
-~~~~
-
-The early exporter is the same construction keyed by
-early_exporter_secret.  The raw label is the first Final's context and
-is framed under "ctx_" ({{expand-op}}).  An implementation MUST reject a
-TLS-Exporter request whose label exceeds the 65535-octet frame limit,
-rather than reduce its length modulo 65536.
-
-The intermediate lets an implementation that knows all its exporter
-labels derive their label secrets and then erase exporter_secret, as
-{{Appendix F.1.4 of RFC9846}} recommends.
-
-Framing the raw label separates inputs to the first Final without
-relying on TranscriptHash collision resistance for that separation.  The
-second Final takes the context hash because the context has unbounded
-length.  An implementation MUST reject a TLS-Exporter request for zero
-octets or for more than 65535 octets of output.  Reducing a longer
-request modulo 65536 would let two different requested lengths bind the
-same encoded value.
-
-## ECH Acceptance Confirmations {#ech-generic}
-
-This document updates {{RFC9849}} for a connection that negotiates a KDF
-of this document.  A connection that negotiates no KDF uses {{RFC9849}}
-unchanged.  For the KDFs of this document, the ECH acceptance signals of
-{{RFC9849}} are:
-
-~~~~
-D = Init(ClientHelloInner.random)
-
-hrr_accept_confirmation =
-    Final(Clone(D), "hca",
-          TranscriptHash(hrr_ech_conf_messages), 8)
-
-accept_confirmation =
-    Final(D, "eca",
-          TranscriptHash(ech_conf_messages), 8)
-~~~~
-
-replacing the HKDF-Extract and HKDF-Expand-Label computations of
-{{Section 7.2 of RFC9849}} and its labels "ech accept confirmation" and
-"hrr ech accept confirmation", with ech_conf_messages and
-hrr_ech_conf_messages the handshake message ranges that section
-identifies for each confirmation, per {{Section 4.1 of RFC9846}}.
-TranscriptHash(ech_conf_messages) and
-TranscriptHash(hrr_ech_conf_messages) replace the transcript_ech_conf
-and transcript_hrr_ech_conf values of {{Section 7.2 of RFC9849}}, each
-computed by a single transcript-hash operation.
-
-Keying the confirmation on ClientHelloInner.random alone matches
-{{RFC9849}}, whose confirmation key is HKDF-Extract(0,
-ClientHelloInner.random), with no handshake secret mixed in.  This
-document seeds a dec engine with ClientHelloInner.random itself and
-takes one Final, in place of the extract-then-expand of {{RFC9849}}.
-Computing the confirmation requires ClientHelloInner.random, which only
-the client and a server that holds ClientHelloInner know.  Each
-confirmation's transcript covers the message that carries it, the
-ServerHello or the HelloRetryRequest.
-
-### ECH and KDF Selection {#ech-kdf-selection}
-
-The server applies the rules of {{cipher-suites}} to ClientHelloInner if
-it accepts ECH and to ClientHelloOuter if it rejects it.  The two may
-offer different KDFs.  The client learns which from the server's first
-message, as in {{Section 6.1.4 of RFC9849}}.  It computes the
-confirmation under the KDF that message selects, or as in {{RFC9849}} if
-it selects none, and a confirmation it cannot compute counts as a
-rejection.  It then applies the rules of {{cipher-suites}} to the same
-ClientHello.  The KDF of the HPKE suite that encrypts ClientHelloInner
-plays no part in this selection.
-
-## PSK Import Derivation {#import-derivation}
-
-An external PSK is imported per target KDF ({{psk-importer}}).  For
-every KDF of this document, ipsk is the "ipk" derivation of
-{{expand-op}}, keyed by epsk with TranscriptHash(ImportedIdentity) as
-context, with target_kdf as the KDF.  This follows the shape of the
-derivation in {{RFC9258}}, with the entire serialized ImportedIdentity
-reduced by the transcript hash as the context.  ipsk is an explicit
-octet string by design:  it crosses a system boundary into the PSK
-store.  epsk is absorbed as the secret of a dec engine-based derivation
-({{expand-op}}).  In the XOF instantiation, a low-entropy or
-attacker-influenced epsk never keys either profile's underlying
-permutation directly.
-
 # Negotiating a KDF {#cipher-suites}
 
 This document defines no cipher suites.  A connection uses the cipher
@@ -1037,6 +620,78 @@ AES-128-GCM, its Nk and Nn, and its per-record nonce construction from
 the suite, and takes SHA-256 from nowhere:  no part of the key schedule
 uses it.  A connection that negotiates no KDF is unaffected:  the
 suite's hash governs its schedule exactly as TLS 1.3 specifies.
+
+## ECH and KDF Selection {#ech-kdf-selection}
+
+The server applies the rules of {{cipher-suites}} to ClientHelloInner if
+it accepts ECH and to ClientHelloOuter if it rejects it.  The two may
+offer different KDFs.  The client learns which from the server's first
+message, as in {{Section 6.1.4 of RFC9849}}.  It computes the
+confirmation under the KDF that message selects, or as in {{RFC9849}} if
+it selects none, and a confirmation it cannot compute counts as a
+rejection.  It then applies the rules of {{cipher-suites}} to the same
+ClientHello.  The KDF of the HPKE suite that encrypts ClientHelloInner
+plays no part in this selection.
+
+# KDF Selection and PSK Compatibility {#governing-profile}
+
+The negotiated KDF governs the whole key schedule of a connection, the
+role SHA-256 or SHA-384 plays in {{Section 7.1 of RFC9846}}.  Its dec
+engine instantiation runs every derivation of the schedule
+({{dec-schedule}}).
+
+A PSK binder is computed before the server selects a cipher suite, and
+verified under the KDF the PSK is bound to.  As in {{Section 4.3.11 of
+RFC9846}}, a server MUST verify the binder of any PSK it selects.  The
+binder is keyed by a secret derived under that KDF
+({{finished-and-binder-mac}}), so a binder computed under one KDF
+verifies under another only by chance.
+
+A server MUST NOT select a PSK unless the KDF of the connection it forms
+is compatible with the KDF associated with the PSK.  Two KDFs are
+compatible only if they are the same TLS KDF Identifier.  This document
+defines no broader compatibility.  This rule is the analogue of
+{{Section 4.3.11 of RFC9846}}, which requires a resumption to share the
+PSK's hash:  under this document the KDF is the hash
+({{profile-governs}}).  A client MUST abort the handshake with an
+illegal_parameter alert if the server selects a PSK whose KDF is
+incompatible with the selected KDF, as that section requires of the
+hash.
+
+Otherwise a 1-RTT resumption follows TLS 1.3.  The selected cipher suite
+need not equal the PSK's associated cipher suite.  A resumption MAY
+change the AEAD as long as the KDFs are compatible.  The selected suite
+appears in the ServerHello and therefore in the transcript, which
+separates every handshake and application output as in TLS 1.3
+({{downgrade-resistance}}).
+
+After a HelloRetryRequest, an updated binder remains under the PSK's
+KDF.  A client SHOULD omit from its updated ClientHello any PSK whose
+KDF is incompatible with the KDF implied by the HelloRetryRequest, and
+MUST recompute binders as required by {{Section 4.3.11.2 of RFC9846}}.
+
+For 0-RTT, the server MUST require the selected cipher suite to equal
+the PSK's associated cipher suite ({{zero-rtt}}).  This is TLS 1.3's own
+0-RTT rule.
+
+A PSK that is offered but not selected contributes no secret to the
+schedule, though its identity and binder remain in the ClientHello and
+so in the transcript.  If the server does not select the client's PSK,
+both peers compute the connection's schedule as a handshake without a
+PSK:  the client discards any PSK-keyed schedule state it built for the
+binder or for early data, along with its outputs, and begins the
+schedule again with the empty PSK, applying the destruction rules of its
+KDF.
+
+Implementations MUST associate every PSK and session ticket with its KDF
+to select a compatible PSK and compute its binder.  For an imported PSK,
+this is its target_kdf ({{psk-importer}}).  Implementations MUST also
+retain the PSK's associated early-data parameters (cipher suite, ALPN,
+and early-data permission).  As in {{Section 4.3.10 of RFC9846}}, these
+are provisioned along with the key for external PSKs, including imported
+PSKs, and negotiated when the PSK was established for resumption PSKs
+and session tickets.  An imported PSK without provisioned early-data
+parameters is not eligible for early data.
 
 # The Dec Engine-Based Key Schedule {#dec-schedule}
 
@@ -1506,6 +1161,351 @@ transcript at the leaves.  In the XOF instantiation, the stage trunks
 themselves bind no transcript, since a Derive leaves its engine
 unchanged and the early FinalN runs on a Clone.  In that instantiation,
 the derivation graph maps onto the TLS 1.3 graph ({{derivation-graph}}).
+
+# Keyed Derivations {#derived-outputs}
+
+Every derivation in this document that is keyed by a retained
+octet-string secret, rather than by a live stage of a profile's
+schedule, is a dec engine rooted at that secret ({{dec-schedule}}),
+specified in {{expand-op}}.  MAC, which computes the Finished and PSK
+binder tags, is one such derivation ({{mac-op}}).  The stage schedule is
+specified in {{key-schedule}}.
+
+## Deriving from a Retained Secret {#expand-op}
+
+A value keyed by a retained octet-string secret uses Final or FinalN
+({{dec-interface}}) whose dec engine is seeded with that secret rather
+than run as a live stage trunk.  The seed is the secret itself:
+Init(secret).  Final then adds the context under the "ctx_" tag if any,
+the label, and the output length under the "out_" tag:
+
+~~~~
+D     = Init(secret)                # Init frames schedule_label, "seed"
+value = Final(D, label, [context], [L])
+
+# Alternatively, for multiple outputs:
+D = Init(secret)
+(o_1, ..., o_k) =
+    FinalN(D, [(label_1, L_1),
+               ...,
+               (label_k, L_k)], [context])
+~~~~
+
+label is a 3-octet label registered in the TLS XOF Key Schedule Labels
+registry ({{iana-labels}}), whose initial contents are the labels of
+{{labels}}, context is an octet string, and L is the output length in
+octets.  Every item is length-framed by the dec engine
+({{domain-separation}}).  FinalN binds the ordered labels and lengths
+and returns the corresponding output tuple.  As specified in
+{{dec-interface}}, an empty context is omitted rather than framed, and
+L never exceeds 65535 octets ({{schedule-profiles}}).
+Such a Final is the analogue of TLS 1.3's HKDF-Expand-Label, and
+{{labels}} gives the label each of its labels replaces in TLS 1.3 or
+DTLS 1.3.
+
+The following retained-secret derivations are instances of this shape,
+each fixing the base secret, label, context, and output length.  The
+exporter ({{exporters-generic}}) uses two such derivations, with the raw
+exporter label as the first context and the context hash as the second.
+The ECH acceptance confirmations ({{ech-generic}}) take a transcript
+hash as context, and MAC ({{mac-op}}) takes the message it
+authenticates.  Every derivation of this shape carries its context under
+the "ctx_" tag, including one whose context is itself a transcript hash.
+
+1. Early, handshake, and application record keys, together with the
+   handshake finished_key and next application traffic secret
+   ({{record-keys-generic}}, {{key-update-generic}}).  These apply
+   separately to each direction, with "key" producing write_key ||
+   write_iv.
+
+2. resumption_psk:  base secret resumption_secret, label "rsp", context
+   ticket_nonce, and length SecretLen in a single-output Final.
+
+3. ipsk ({{import-derivation}}):  base secret epsk, label "ipk", context
+   TranscriptHash(ImportedIdentity), and length SecretLen in a
+   single-output Final.
+
+## MAC {#mac-op}
+
+MAC(key, message, L) computes every tag in this document:  the PSK
+binder, both Finished values, and the Finished of an Exported
+Authenticator ({{exported-authenticators}}).  It is a Final over a dec
+engine seeded with the key ({{expand-op}}), with the label "mac" and the
+message as its context:
+
+~~~~
+MAC(key, message, L) = Final(Init(key), "mac", message, L)
+~~~~
+
+In both profiles of this document, every MAC takes a 64-octet key and a
+64-octet transcript hash.  In the XOF instantiation
+({{xof-instantiation}}), its 167-octet input to DF places both key and
+message on 8-octet boundaries ({{labels}}), with "dtls13" replacing
+"tls13 " on DTLS 1.3 connections ({{dtls}}):
+
+~~~~
+offset
+     0  0x0006 || "tls13 "    frame(schedule_label), from Init
+     8  0x0004 || "seed"      frame("seed")
+    14  0x0040 || key         frame(key), at offset 16
+    80  0x0004 || "ctx_"      frame("ctx_")
+    86  0x0040 || message     frame(message), at offset 88
+   152  0x0003 || "mac"       frame("mac"), the label
+   157  0x0004 || "out_"      frame("out_")
+   163  0x0002 || uint16(L)   frame(uint16(L))
+~~~~
+
+No other derivation of this document uses the label "mac", so a MAC
+input is never the input of another derivation ({{domain-separation}}).
+The output length is bound by the "out_" item as in every Final, so tags
+of different lengths are computed over different inputs.  MAC is the
+analogue of TLS 1.3's HMAC-based Finished and binder MACs, and like them
+it is keyed by a dedicated key that keys nothing else
+({{finished-and-binder-mac}}, {{exported-authenticators}}).  The client
+and server Finished values are computed the same way, each over a
+different key and a different message.  L never exceeds 65535 octets
+({{schedule-profiles}}).
+
+## Record Keys {#record-keys-generic}
+
+Record keys are the "key" output of {{expand-op}}.  A retained traffic
+secret suffices to re-derive its keys, as in TLS 1.3.  For early-data
+keys, derived before the ServerHello, Nk and Nn are those of the offered
+PSK's associated cipher suite.  For every other traffic secret they are
+those of selected_cipher_suite.
+
+Early record keys use the single-output encoding:
+
+~~~~
+# no context, so the third argument is the output length
+key_block = Final(Init(c_e_traffic), "key", Nk + Nn)
+write_key = key_block[0..Nk]
+write_iv  = key_block[Nk..Nk+Nn]
+~~~~
+
+Each handshake traffic secret uses a fixed FinalN call that also
+produces that sender's Finished key:
+
+~~~~
+(finished_key, key_block) =
+    FinalN(Init(hs_traffic_secret), [("fin", SecretLen),
+                                     ("key", Nk + Nn)])
+
+write_key = key_block[0..Nk]
+write_iv  = key_block[Nk..Nk+Nn]
+~~~~
+
+Every application traffic-secret generation uses a fixed FinalN call
+that also produces the next generation's secret:
+
+~~~~
+(app_traffic_secret_{N+1}, key_block_N) =
+    FinalN(Init(app_traffic_secret_N), [("upd", SecretLen),
+                                        ("key", Nk + Nn)])
+
+write_key_N = key_block_N[0..Nk]
+write_iv_N  = key_block_N[Nk..Nk+Nn]
+~~~~
+
+The application record FinalN runs even when no KeyUpdate is planned, so
+the next traffic secret exists from the start of its predecessor's
+epoch.  The next generation's record keys are derived only when its
+epoch starts.
+
+When SecretLen is a multiple of 8 (64 in both profiles of this
+document), the secret and key_block start on 64-bit boundaries,
+and the IV does too when Nk is a multiple of 8.  Each descriptor's
+length is bound into the input.  The split is unambiguous:  Nk and Nn
+are fixed by the suite, and their sum is bound into the derivation as
+the key_block output length, so Nk + Nn also changes the finished_key or
+next traffic secret derived alongside it.  The traffic secret is already
+specific to one direction and one stage, so no direction or epoch input
+is needed.  The per-record nonce construction, record format, and AEAD
+additional data are unchanged from TLS 1.3, or from DTLS 1.3 on a DTLS
+1.3 connection.
+
+## Key Update {#key-update-generic}
+
+A key update installs app_traffic_secret_{N+1}, the "upd" output already
+produced with generation N's record keys ({{record-keys-generic}}).  It
+then runs the application record FinalN again, under the installed
+secret:
+
+~~~~
+# next_secret is the "upd" slice retained from generation N
+app_traffic_secret_{N+1} = next_secret
+
+(next_secret, key_block_{N+1}) =
+    FinalN(Init(app_traffic_secret_{N+1}), [("upd", SecretLen),
+                                            ("key", Nk + Nn)])
+
+write_key_{N+1} = key_block_{N+1}[0..Nk]
+write_iv_{N+1}  = key_block_{N+1}[Nk..Nk+Nn]
+~~~~
+
+The new next_secret is app_traffic_secret_{N+2} and is retained until
+the next update.
+
+An implementation MUST NOT derive generation N+1 from anything other
+than generation N, in particular not from a retained stage accumulator
+or a counter: that rule determines the derived value and so is an
+interoperability requirement.  Each generation is also an erasure
+boundary.  In TLS, the previous secret, its keys, and any schedule state
+derived from them are destroyed once the new generation is installed,
+except for the successor secret deliberately carried across the boundary
+({{erasure-boundaries}}).  In DTLS, a receiver MUST retain the previous
+epoch's record key, IV, and sn_key ({{dtls}}), or their traffic secret,
+until it successfully decrypts a record from the new epoch ({{Section 8
+of RFC9147}}).
+
+## Finished and PSK Binder MACs {#finished-and-binder-mac}
+
+Finished and PSK binder verify_data are computed under a dedicated MAC
+key, derived from a stage or traffic secret ({{expand-op}}), rather than
+by MACing that secret directly.  This matches {{Section 4.5.3 of
+RFC9846}}:  finished_key and binder_key take the roles of TLS 1.3's
+identically named intermediates, and MAC takes the role of TLS 1.3's
+HMAC.
+
+A handshake finished_key is the "fin" output of the FinalN that derives
+that sender's handshake record keys ({{record-keys-generic}}).
+
+~~~~
+# For post-handshake authentication only:
+finished_key = Final(Init(base_key), "fin")
+
+# For every Finished:
+verify_data = MAC(finished_key, th, FLen)
+~~~~
+
+For post-handshake authentication, base_key is the sender's current
+application traffic secret from the authentication-input table of
+{{Section 4.5 of RFC9846}}.  The label is "fin", and th covers the
+Handshake Context and authentication messages that the same table gives
+for that Finished, up to but not including the Finished being computed.
+For a PSK binder, the dedicated key is derived in two steps, as TLS 1.3
+derives binder_key in Section 7.1 and then finished_key from it in
+Section 4.3.11.2, via Section 4.5.3:
+
+~~~~
+(H, binder_key) = Ratchet(E, [(binder_label, SecretLen)])
+
+finished_key = Final(Init(binder_key), "fin")
+verify_data  = MAC(finished_key, TH_CH0, FLen)
+~~~~
+
+E is the live early trunk of the schedule keyed by that PSK, before its
+ratchet ({{key-schedule}}).  The Ratchet returns binder_key alongside
+the handshake engine H, so the early trunk is the analogue of TLS 1.3's
+Early Secret from which {{Section 7.1 of RFC9846}} derives binder_key.
+binder_label is "ebk" for a non-imported external PSK, replacing "ext
+binder", "ibk" for an imported PSK, replacing "imp binder" from
+{{Section 5.2 of RFC9258}}, and "rbk" for a resumption PSK, replacing
+"res binder".
+
+The handshake dec engine depends on this Ratchet's binder label
+({{key-schedule}}), so equal non-imported external, imported, and
+resumption PSK bytes lead to different handshake-stage inputs.  Without
+a PSK the Ratchet carries no binder_key.
+
+finished_key is derived under "fin" for both a Finished and a binder,
+and the two are already separated one step up by their base secret, a
+traffic secret against binder_key.  Both finished_key and binder_key are SecretLen octets (64 octets in both
+profiles; {{turboshake-profile}}, {{shake-profile}}), matching TLS 1.3's
+use of Hash.length for the same intermediates.  Binder verification
+follows {{governing-profile}}.
+
+{{comparison}} counts every finished_key and binder_key derivation of a
+representative full handshake against the corresponding TLS 1.3
+HKDF-Expand-Label calls.
+
+Binders are computed before the ServerHello.  The early trunk binds no
+cipher suite, so the client can obtain binder_key at ClientHello time
+({{dec-schedule}}).
+
+## Exporters {#exporters-generic}
+
+Exporters use two retained-secret derivations, following the shape of
+{{Section 7.5 of RFC9846}}:
+
+~~~~
+TLS-Exporter(label, context, length):
+    exporter_label_secret = Final(Init(exporter_secret), "exl",
+                                  label, SecretLen)
+    return Final(Init(exporter_label_secret), "exp",
+                 TranscriptHash(context), length)
+~~~~
+
+The early exporter is the same construction keyed by
+early_exporter_secret.  The raw label is the first Final's context and
+is framed under "ctx_" ({{expand-op}}).  An implementation MUST reject a
+TLS-Exporter request whose label exceeds the 65535-octet frame limit,
+rather than reduce its length modulo 65536.
+
+The intermediate lets an implementation that knows all its exporter
+labels derive their label secrets and then erase exporter_secret, as
+{{Appendix F.1.4 of RFC9846}} recommends.
+
+Framing the raw label separates inputs to the first Final without
+relying on TranscriptHash collision resistance for that separation.  The
+second Final takes the context hash because the context has unbounded
+length.  An implementation MUST reject a TLS-Exporter request for zero
+octets or for more than 65535 octets of output.  Reducing a longer
+request modulo 65536 would let two different requested lengths bind the
+same encoded value.
+
+## ECH Acceptance Confirmations {#ech-generic}
+
+This document updates {{RFC9849}} for a connection that negotiates a KDF
+of this document.  A connection that negotiates no KDF uses {{RFC9849}}
+unchanged.  For the KDFs of this document, the ECH acceptance signals of
+{{RFC9849}} are:
+
+~~~~
+D = Init(ClientHelloInner.random)
+
+hrr_accept_confirmation =
+    Final(Clone(D), "hca",
+          TranscriptHash(hrr_ech_conf_messages), 8)
+
+accept_confirmation =
+    Final(D, "eca",
+          TranscriptHash(ech_conf_messages), 8)
+~~~~
+
+replacing the HKDF-Extract and HKDF-Expand-Label computations of
+{{Section 7.2 of RFC9849}} and its labels "ech accept confirmation" and
+"hrr ech accept confirmation", with ech_conf_messages and
+hrr_ech_conf_messages the handshake message ranges that section
+identifies for each confirmation, per {{Section 4.1 of RFC9846}}.
+TranscriptHash(ech_conf_messages) and
+TranscriptHash(hrr_ech_conf_messages) replace the transcript_ech_conf
+and transcript_hrr_ech_conf values of {{Section 7.2 of RFC9849}}, each
+computed by a single transcript-hash operation.
+
+Keying the confirmation on ClientHelloInner.random alone matches
+{{RFC9849}}, whose confirmation key is HKDF-Extract(0,
+ClientHelloInner.random), with no handshake secret mixed in.  This
+document seeds a dec engine with ClientHelloInner.random itself and
+takes one Final, in place of the extract-then-expand of {{RFC9849}}.
+Computing the confirmation requires ClientHelloInner.random, which only
+the client and a server that holds ClientHelloInner know.  Each
+confirmation's transcript covers the message that carries it, the
+ServerHello or the HelloRetryRequest.
+
+## PSK Import Derivation {#import-derivation}
+
+An external PSK is imported per target KDF ({{psk-importer}}).  For
+every KDF of this document, ipsk is the "ipk" derivation of
+{{expand-op}}, keyed by epsk with TranscriptHash(ImportedIdentity) as
+context, with target_kdf as the KDF.  This follows the shape of the
+derivation in {{RFC9258}}, with the entire serialized ImportedIdentity
+reduced by the transcript hash as the context.  ipsk is an explicit
+octet string by design:  it crosses a system boundary into the PSK
+store.  epsk is absorbed as the secret of a dec engine-based derivation
+({{expand-op}}).  In the XOF instantiation, a low-entropy or
+attacker-influenced epsk never keys either profile's underlying
+permutation directly.
 
 # The XOF Instantiation {#xof-instantiation}
 
