@@ -912,12 +912,14 @@ accept_confirmation =
 ~~~~
 
 replacing the HKDF-Extract and HKDF-Expand-Label computations of
-{{RFC9849}} and its labels "ech accept confirmation" and "hrr ech accept
-confirmation", with ech_conf_messages and hrr_ech_conf_messages the
-handshake message ranges that document identifies for each confirmation,
-per {{Section 4.1 of RFC9846}}.  TranscriptHash(ech_conf_messages) is
-the transcript_ech_conf of {{RFC9849}}, the same single transcript-hash
-operation, applied once.
+{{Section 7.2 of RFC9849}} and its labels "ech accept confirmation" and
+"hrr ech accept confirmation", with ech_conf_messages and
+hrr_ech_conf_messages the handshake message ranges that section
+identifies for each confirmation, per {{Section 4.1 of RFC9846}}.
+TranscriptHash(ech_conf_messages) and
+TranscriptHash(hrr_ech_conf_messages) replace the transcript_ech_conf
+and transcript_hrr_ech_conf values of {{Section 7.2 of RFC9849}}, each
+computed by a single transcript-hash operation.
 
 Keying the confirmation on ClientHelloInner.random alone matches
 {{RFC9849}}, whose confirmation key is HKDF-Extract(0,
@@ -983,6 +985,19 @@ The extension_data of a schedule_profile extension
 preference order, and a single uint16 in a ServerHello or a
 HelloRetryRequest.
 
+A client MUST NOT send schedule_profile unless it offers TLS 1.3 or
+DTLS 1.3.  A client whose local policy requires an alternative schedule
+MUST NOT offer versions prior to TLS 1.3 or DTLS 1.3.  A server that
+negotiates a version prior to TLS 1.3 or DTLS 1.3 MUST ignore
+schedule_profile and MUST NOT send it in ServerHello.  If
+schedule_profile appears in a pre-TLS 1.3 or pre-DTLS 1.3 ServerHello,
+the client MUST abort with an illegal_parameter alert (or
+unsupported_extension if the client did not send it).  An endpoint
+receiving a malformed schedule_profile extension MUST abort with a
+decode_error alert; malformed encodings include an empty list, an odd
+octet length, or a ServerHello or HelloRetryRequest extension whose
+length is not 2 octets.
+
 Absence is the default, and the default is TLS 1.3:  a connection whose
 ClientHello omits the extension, or whose server does not echo it, runs
 the key schedule in {{Section 7.1 of RFC9846}}, HKDF over the negotiated
@@ -1001,10 +1016,13 @@ data ({{Section 6.1.6 of RFC9849}}).  The offered list does not signal
 whether the client requires an alternative schedule or permits fallback.
 
 Because absence is the sole signal for the TLS 1.3 schedule, a
-ScheduleProfileList MUST NOT include HKDF_SHA256 or HKDF_SHA384, the
-other values of the TLS KDF Identifiers registry ({{RFC9258}}).  A
-server that receives either MUST treat it as if that KDF were not
-offered, and MUST NOT select it.
+ScheduleProfileList MUST NOT include Reserved (0x0000), HKDF_SHA256
+(0x0001), or HKDF_SHA384 (0x0002) from the TLS KDF Identifiers registry
+({{RFC9258}}).  A server MUST ignore those values, any unrecognized or
+GREASE values, and any duplicate values in a received
+ScheduleProfileList, and MUST NOT select them.  If no offered value is
+supported, the server omits the schedule_profile extension from its
+HelloRetryRequest or ServerHello.
 
 The KDFs of this document are TLS13_TURBOSHAKE256
 ({{turboshake-profile}}) and TLS13_SHAKE256 ({{shake-profile}}).
@@ -1020,18 +1038,21 @@ send the extension in its ServerHello, so the selection is covered by
 the transcript ({{downgrade-resistance}}).
 
 A server that sends a HelloRetryRequest and selects a KDF of this
-document MUST carry the selected KDF as a schedule_profile extension in
-the HelloRetryRequest.  That selection pins the KDF for the rest of the
-handshake and is the KDF implied by the HelloRetryRequest
-({{governing-profile}}).  The client computes its second ClientHello and
-every later checkpoint under that KDF, and the HelloRetryRequest is
-covered by the transcript.  A HelloRetryRequest without the extension
-selects the TLS 1.3 schedule for the rest of the handshake, and the
-server MUST NOT then send the extension in its ServerHello.  A client
-that sent schedule_profile MUST abort the handshake with an
-illegal_parameter alert if the ServerHello's schedule_profile, present
-or absent, differs from the HelloRetryRequest's, as {{Section 4.2.4 of
-RFC9846}} requires for the cipher suite.
+document MUST carry the selected KDF in its schedule_profile extension.
+That selection pins the KDF for the rest of the handshake and is the KDF
+implied by the HelloRetryRequest ({{governing-profile}}).  The client
+computes its second ClientHello and every later checkpoint under that
+KDF, and the HelloRetryRequest is covered by the transcript.  The
+client's second ClientHello MUST carry the identical schedule_profile
+extension as its first ClientHello (or omit it if the first omitted it),
+per {{Section 4.2.2 of RFC9846}}.  If the schedule_profile extension
+changes, the server MUST abort with an illegal_parameter alert.  A
+HelloRetryRequest without schedule_profile selects the TLS 1.3 schedule
+for the rest of the handshake, and the server MUST NOT then include the
+extension in its ServerHello.  If the ServerHello's extension (present
+or absent) disagrees with the HelloRetryRequest's after the client
+offered schedule_profile, the client MUST abort with illegal_parameter,
+matching {{Section 4.2.4 of RFC9846}}.
 
 With ECH, these rules apply to the ClientHello that
 {{ech-kdf-selection}} identifies.
@@ -1483,12 +1504,16 @@ binder_label is selected as specified in {{finished-and-binder-mac}}.
 The early traffic and exporter FinalN uses TH_CH even if only one of its
 outputs is needed.
 
-When the negotiated group is a hybrid or other multi-component key
-exchange, shared_secret denotes the ordered list of component shared
-secrets whose concatenation the group specification defines as its
-shared secret (for example, {{RFC9954}}).  Both peers MUST use exactly
-those components in that concatenation order, absorbing each with its
-own Absorb(H, "shs_", component), without first concatenating them.
+When the negotiated group is a concatenation-based hybrid or other
+multi-component key exchange whose specification defines its shared
+secret as the concatenation of component shared secrets (for example,
+{{RFC9954}}), both peers MUST agree on the group's ordered component
+list and absorb each component separately via Absorb(H, "shs_",
+component) in that order, without first concatenating them.  For a
+single-output group, or a hybrid group whose specification defines a
+single combined shared secret via an internal combiner rather than
+concatenation, peers MUST absorb that single shared secret with one
+Absorb(H, "shs_", shared_secret) call.
 
 ### Absent and Empty Inputs {#absent-empty}
 
@@ -1769,13 +1794,18 @@ the same epsk for both profiles feeds that secret to both permutations
 Early data remains PSK-only and remains replayable under the TLS 1.3
 anti-replay model.  This document changes neither.  A client MAY send
 early data using the first offered PSK's associated parameters
-({{governing-profile}}) only if they permit early data and the
-associated cipher suite is among those it offers.  A server MUST reject
-early data unless the offered PSK's associated parameters permit early
-data, the selected cipher suite equals the offered PSK's associated
-cipher suite, the selected ALPN equals the PSK's associated ALPN, and
-all TLS 1.3 anti-replay checks pass.  The suite-equality check, not the
-binder, prevents redirecting early data to a different AEAD.
+({{governing-profile}}) only if those parameters permit early data and
+the associated cipher suite is among those offered.  The client MUST
+also offer that PSK's associated KDF in schedule_profile, or permit HKDF
+fallback (including by omitting schedule_profile) when the PSK is bound
+to TLS 1.3 HKDF.  A server MUST reject early data unless it selects the
+first offered PSK (selected_identity 0) without a HelloRetryRequest and
+the negotiated KDF is compatible with that PSK's KDF
+({{governing-profile}}).  The server MUST also verify that the PSK's
+parameters permit early data, that the selected cipher suite and ALPN
+match the PSK's associated cipher suite and ALPN, and that all TLS 1.3
+anti-replay checks pass.  The suite-equality check, not the binder,
+prevents redirecting early data to a different AEAD.
 
 # Authentication {#authentication}
 
@@ -1783,7 +1813,8 @@ Certificate-based authentication is negotiated as in TLS 1.3, and what a
 CertificateVerify signs follows from the transcript hash.  The content
 covered by the signature is Transcript-Hash(Handshake Context,
 Certificate) ({{Section 4.5.2 of RFC9846}}), and under a KDF of this
-document that is the 64-octet TranscriptHash of {{transcript-hash}}.
+document that is the TranscriptHash of {{transcript-hash}} (64 octets in
+both profiles of this document).
 The 64 octets of 0x20, the context string, and the separator octet are
 unchanged, so a server signs:
 
@@ -1811,21 +1842,30 @@ authentication.
 This section lists the alerts an implementation of this document sends,
 in addition to those already defined by TLS 1.3:
 
+- decode_error:  a malformed schedule_profile extension in a
+  ClientHello, ServerHello, or HelloRetryRequest ({{cipher-suites}}).
+
 - illegal_parameter:  a ServerHello or HelloRetryRequest that selects a
-  KDF missing from the client's schedule_profile list, a ServerHello
-  whose schedule_profile differs from the HelloRetryRequest's when the
-  client sent one, or a selected PSK whose KDF, for an imported PSK its
-  target_kdf, is incompatible with the selected KDF.
+  KDF missing from the client's schedule_profile list; a ServerHello
+  whose schedule_profile differs from the HelloRetryRequest's, present
+  or absent, when the client sent schedule_profile; a second ClientHello
+  after a HelloRetryRequest whose schedule_profile differs from the
+  first ClientHello's; a ServerHello negotiating a version prior to
+  TLS 1.3 or DTLS 1.3 that carries schedule_profile when the client
+  offered it; or a selected PSK whose KDF (for an imported PSK, its
+  target_kdf) is incompatible with the selected KDF.
 
 - unsupported_extension:  a schedule_profile extension in a ServerHello
   or HelloRetryRequest when the ClientHello did not carry one, as in TLS
   1.3.
 
-- decrypt_error: a handshake or post-handshake Finished, or a PSK binder
-  MAC, that fails verification, as in TLS 1.3.
+- decrypt_error:  a handshake or post-handshake Finished, or a PSK
+  binder MAC, that fails verification, as in TLS 1.3.
 
 - handshake_failure:  the server's first message omits schedule_profile
-  when local policy requires a KDF of this document ({{cipher-suites}}).
+  when local policy requires a KDF of this document, except during a
+  ClientHelloOuter recovery handshake after ECH rejection
+  ({{cipher-suites}}).
 
 # Companion Mechanisms {#companion-mechanisms}
 
@@ -1860,8 +1900,11 @@ this document, an endpoint that negotiates that KDF MUST NOT use the
 mechanism on that connection.  QUIC {{RFC9001}} has no such
 specification yet:  its "quic key", "quic iv", "quic hp", and "quic ku"
 labels are not registered ({{iana-labels}}), and its Initial secrets are
-derived before any KDF is negotiated.  An endpoint MUST NOT negotiate a
-KDF of this document in QUIC until one exists.
+derived before any KDF is negotiated.  Until such a specification
+exists, a QUIC client MUST NOT send schedule_profile, and a QUIC server
+MUST NOT select a KDF of this document; a QUIC server receiving
+schedule_profile omits it from its response (or aborts the handshake if
+local policy requires).
 
 ## DTLS 1.3 {#dtls}
 
@@ -1923,22 +1966,22 @@ connection that negotiates a KDF of this document.  A connection that
 negotiates no KDF uses {{RFC9261}} unchanged.
 
 The authenticator hash is the KDF's TranscriptHash
-({{transcript-hash}}), and its output length is 64 octets.  The
-Handshake Context and the Finished MAC Key of Section 5.1 of {{RFC9261}}
-are values of the TLS-Exporter of {{exporters-generic}}, keyed by
-exporter_secret, with the labels {{RFC9261}} registers, an empty
-context, and a length of 64 octets.  For an authenticator sent by the
-server:
+({{transcript-hash}}), whose output length HLen is 64 octets in both
+profiles of this document.  The Handshake Context and the Finished MAC
+Key of {{Section 5.1 of RFC9261}} are values of the TLS-Exporter of
+{{exporters-generic}}, keyed by exporter_secret, with the labels
+{{RFC9261}} registers, an empty context, and length HLen.  For an
+authenticator sent by the server:
 
 ~~~~
 HC = TLS-Exporter(
-       "EXPORTER-server authenticator handshake context", "", 64)
+       "EXPORTER-server authenticator handshake context", "", HLen)
 FK = TLS-Exporter(
-       "EXPORTER-server authenticator finished key", "", 64)
+       "EXPORTER-server authenticator finished key", "", HLen)
 ~~~~
 
 A client uses the "EXPORTER-client" labels in the same way.  The
-CertificateVerify of Section 5.2.2 of {{RFC9261}} signs the octet 0x20
+CertificateVerify of {{Section 5.2.2 of RFC9261}} signs the octet 0x20
 repeated 64 times, the context string "Exported Authenticator", a zero
 octet, and:
 
@@ -1946,8 +1989,8 @@ octet, and:
 TranscriptHash(HC || authenticator request || Certificate)
 ~~~~
 
-The Finished of Section 5.2.3 of {{RFC9261}} is the MAC of {{mac-op}} in
-place of HMAC, with FLen, which is 64:
+The Finished of {{Section 5.2.3 of RFC9261}} is the MAC of {{mac-op}} in
+place of HMAC, with output length FLen (64 octets in both profiles):
 
 ~~~~
 Finished = MAC(FK,
