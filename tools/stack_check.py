@@ -49,7 +49,7 @@ def go_environment():
                       ("GOMODCACHE", STACK / "modcache")):
         path.mkdir(parents=True, exist_ok=True)
         env[key] = str(path)
-    env.update(GOPROXY="off", GOFLAGS="-modcacherw", GOTOOLCHAIN="local")
+    env.update(GOENV="off", GOPROXY="off", GOFLAGS="-modcacherw", GOTOOLCHAIN="local")
     return env
 
 
@@ -104,6 +104,21 @@ def check_bogo(results, expected):
         raise ValueError(f"BoGo: {len(bad)} changed subtest(s):\n" + "\n".join(bad))
 
 
+def format_go_test_output(text):
+    parts = []
+    for line in text.splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            parts.append(line + "\n")
+            continue
+        if isinstance(event, dict):
+            parts.append(event.get("Output", ""))
+        else:
+            parts.append(line + "\n")
+    return "".join(parts)
+
+
 def run_tests(label, pattern, env):
     cmd = [str(STACK / "go/bin/go"), "test", "-json", "crypto/tls",
            "-run", pattern, "-count=1", "-timeout=15m"]
@@ -113,8 +128,7 @@ def run_tests(label, pattern, env):
     log.write_text(result.stdout)
     (STACK / f"{label}.stderr.log").write_text(result.stderr)
     if result.returncode:
-        output = "".join(json.loads(line).get("Output", "")
-                         for line in result.stdout.splitlines())
+        output = format_go_test_output(result.stdout)
         raise ValueError(f"{label} failed (see {log.relative_to(ROOT)}):\n"
                          + "\n".join((output + result.stderr).splitlines()[-12:]))
     return go_test_results(result.stdout)
