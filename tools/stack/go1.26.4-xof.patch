@@ -126,10 +126,10 @@ index cfadec6..4bf76fa 100644
  }
 diff --git a/src/crypto/tls/dec_early_branch_test.go b/src/crypto/tls/dec_early_branch_test.go
 new file mode 100644
-index 0000000..9740055
+index 0000000..e0969b9
 --- /dev/null
 +++ b/src/crypto/tls/dec_early_branch_test.go
-@@ -0,0 +1,136 @@
+@@ -0,0 +1,197 @@
 +// Copyright 2026 The Go Authors. All rights reserved.
 +// Use of this source code is governed by a BSD-style
 +// license that can be found in the LICENSE file.
@@ -264,6 +264,67 @@ index 0000000..9740055
 +				}
 +			})
 +		}
++	}
++}
++
++func TestDecHRRRetiresDerivedEarlyLeaves(t *testing.T) {
++	for _, p := range []*tls13dec.Profile{tls13dec.SHAKE256, tls13dec.TurboSHAKE256, tls13dec.Duplex} {
++		t.Run(fmt.Sprintf("%04x", kdfForProfile(p)), func(t *testing.T) {
++			conn := &scheduleOwnerReadConn{}
++			config := &Config{InsecureSkipVerify: true, CurvePreferences: []CurveID{X25519}}
++			c := Client(conn, config)
++			c.vers, c.kdf = VersionTLS13, p
++			defer c.scheduleOwner.Close()
++			hello, keys, _, err := c.makeClientHello()
++			if err != nil {
++				t.Fatal(err)
++			}
++			hello.scheduleProfiles = []uint16{kdfForProfile(p)}
++			hello.pskIdentities = []pskIdentity{{label: []byte("ticket")}}
++			hello.pskBinders = [][]byte{make([]byte, tls13dec.MACSize)}
++			suite := cipherSuiteTLS13ByID(TLS_AES_128_GCM_SHA256)
++			psk := bytes.Repeat([]byte{42}, tls13dec.SecretSize)
++			early := c.scheduleOwner.newSchedule(suite, p).(*decSchedule)
++			early.setPSK(psk, true)
++			binder := early.resumptionBinder(early.newTranscript())
++			// Derive early traffic secret BEFORE HRR, matching real 0-RTT client order.
++			earlyTH := early.newTranscript()
++			earlyTH.Write([]byte("ch1"))
++			early.clientEarlyTrafficSecret(earlyTH)
++			if hasEarlyBranch(early) {
++				t.Fatal("E0 should already be retired after ClientEarlyTrafficSecret")
++			}
++			earlyField := reflect.ValueOf(early.early).Elem().FieldByName("early")
++			if earlyField.IsNil() || earlyField.Len() == 0 {
++				t.Fatal("expected cached early leaves before HRR")
++			}
++			read := false
++			conn.beforeRead = func() {
++				read = true
++				if !reflect.ValueOf(early.early).Elem().FieldByName("early").IsNil() {
++					t.Error("HRR retained cached early leaves until the next network read")
++				}
++				expectRetiredStage(t, func() { early.clientEarlyTrafficSecret(earlyTH) })
++				if !bytes.Equal(binder, early.resumptionBinder(early.newTranscript())) {
++					t.Error("retiring early leaves changed the binder")
++				}
++			}
++			serverHello := &serverHelloMsg{
++				vers: VersionTLS12, supportedVersion: VersionTLS13,
++				cipherSuite: suite.id, random: helloRetryRequestRandom,
++				sessionId: hello.sessionId, cookie: []byte("cookie"),
++				scheduleProfile: kdfForProfile(p), scheduleProfileSelected: true,
++			}
++			hs := &clientHandshakeStateTLS13{
++				c: c, ctx: context.Background(), hello: hello, keyShareKeys: keys,
++				earlySecret: early, masterSecret: early, suite: suite,
++				transcript: early.newTranscript(), serverHello: serverHello,
++				session: &SessionState{cipherSuite: suite.id, scheduleProfile: kdfForProfile(p), secret: psk},
++			}
++			if err := hs.processHelloRetryRequest(); !errors.Is(err, io.EOF) || !read {
++				t.Fatalf("HRR error = %v, reached read = %v", err, read)
++			}
++		})
 +	}
 +}
 diff --git a/src/crypto/tls/dec_evidence_test.go b/src/crypto/tls/dec_evidence_test.go
@@ -3180,7 +3241,7 @@ index 0000000..fe5ffc9
 +}
 diff --git a/src/crypto/tls/internal/tls13dec/injectivity_test.go b/src/crypto/tls/internal/tls13dec/injectivity_test.go
 new file mode 100644
-index 0000000..79e5d07
+index 0000000..34a0cbb
 --- /dev/null
 +++ b/src/crypto/tls/internal/tls13dec/injectivity_test.go
 @@ -0,0 +1,259 @@
@@ -3307,7 +3368,7 @@ index 0000000..79e5d07
 +	k := collapsed
 +	var e *EarlyStage
 +	pl.step("NewEarlyStage", nil, func() { e = NewEarlyStage(sp, k, true) })
-+	pl.step("ClientEarlyTrafficSecret", []string{"rbk", "cet+ees"}, func() { e.ClientEarlyTrafficSecret(k) })
++	pl.step("ClientEarlyTrafficSecret", []string{"cet+ees", "rbk"}, func() { e.ClientEarlyTrafficSecret(k) })
 +	pl.step("EarlyExporterMasterSecret", nil, func() { e.EarlyExporterMasterSecret(k) })
 +	pl.step("ResumptionBinderKey", nil, func() { e.BinderKey(false) })
 +	pl.step("ImportedBinderKey", []string{"ibk"}, func() { NewEarlyStage(sp, k, false).BinderKey(true) })
@@ -3586,10 +3647,10 @@ index 0000000..b715f9f
 +}
 diff --git a/src/crypto/tls/internal/tls13dec/review_test.go b/src/crypto/tls/internal/tls13dec/review_test.go
 new file mode 100644
-index 0000000..78d4bd0
+index 0000000..80586fa
 --- /dev/null
 +++ b/src/crypto/tls/internal/tls13dec/review_test.go
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,237 @@
 +// Copyright 2026 The Go Authors. All rights reserved.
 +// Use of this source code is governed by a BSD-style
 +// license that can be found in the LICENSE file.
@@ -3663,13 +3724,34 @@ index 0000000..78d4bd0
 +			}
 +			e := NewEarlyStage(p, ptn(64), true)
 +			branch := e.e0
-+			e.ClientEarlyTrafficSecret(ptn(64))
++			th := ptn(64)
++			e.ClientEarlyTrafficSecret(th)
 +			if e.e0 != nil {
 +				t.Fatal("FinalN did not retire E0")
 +			}
 +			assertRetiredEngine(t, branch)
++			cachedEarly := e.early
++			cachedTH := e.earlyTH
++			binder := e.BinderKey(false)
 +			e.DestroyEarlyData()
-+			e.Destroy()
++			e.DestroyEarlyData()
++			if e.early != nil || e.earlyTH != nil || !e.earlyRetired {
++				t.Fatal("DestroyEarlyData did not clear cached early traffic state")
++			}
++			for _, leaf := range cachedEarly {
++				if !bytes.Equal(leaf, make([]byte, len(leaf))) {
++					t.Error("DestroyEarlyData did not zero cached early leaf")
++				}
++			}
++			if !bytes.Equal(cachedTH, make([]byte, len(cachedTH))) {
++				t.Error("DestroyEarlyData did not zero cached early transcript hash")
++			}
++			mustPanic(t, func() { e.ClientEarlyTrafficSecret(th) })
++			mustPanic(t, func() { e.EarlyExporterMasterSecret(th) })
++			if !bytes.Equal(binder, e.BinderKey(false)) {
++				t.Fatal("DestroyEarlyData changed binder after early traffic derivation")
++			}
++			e.Handshake(ptn(32), ptn(64)).Destroy()
 +		})
 +	}
 +}
@@ -3720,12 +3802,98 @@ index 0000000..78d4bd0
 +		})
 +	}
 +}
++
++type failingRatchetEngine struct {
++	Engine
++	ratcheted          Engine
++	ratchetedDestroyed bool
++}
++
++func (f *failingRatchetEngine) Ratchet() Engine {
++	child := &failingChildEngine{Engine: f.Engine.Ratchet(), destroyed: &f.ratchetedDestroyed}
++	f.ratcheted = child
++	return child
++}
++
++type failingChildEngine struct {
++	Engine
++	destroyed *bool
++}
++
++func (f *failingChildEngine) DeriveN([]output, []byte) [][]byte {
++	panic("injected DeriveN failure")
++}
++
++func (f *failingChildEngine) Destroy() {
++	*f.destroyed = true
++	f.Engine.Destroy()
++}
++
++func TestEngineStageAtomicPanics(t *testing.T) {
++	for _, p := range []*Profile{SHAKE256, TurboSHAKE256, Duplex} {
++		t.Run(profileNames[p], func(t *testing.T) {
++			// Oversized th in earlyTraffic must not mutate e.e/e.h/e.binder.
++			badTHs := [][]byte{ptn(65536)}
++			if p == Duplex {
++				badTHs = append(badTHs, ptn(8150))
++			}
++			for _, badTH := range badTHs {
++				e := NewEarlyStage(p, ptn(64), true)
++				mustPanic(t, func() { e.ClientEarlyTrafficSecret(badTH) })
++				if e.h != nil || e.binder != nil || e.e0 == nil || e.early != nil {
++					t.Fatal("failed earlyTraffic mutated EarlyStage")
++				}
++				// Binder kind was not prematurely locked to resumption.
++				e.BinderKey(true)
++				e.ClientEarlyTrafficSecret(ptn(64))
++				e.Destroy()
++			}
++
++			// Oversized component or th in HandshakeComponents must not mutate e.
++			for _, tc := range []struct {
++				comps [][]byte
++				th    []byte
++			}{
++				{[][]byte{ptn(32), ptn(65536)}, ptn(64)},
++				{[][]byte{ptn(32)}, ptn(65536)},
++			} {
++				e := NewEarlyStage(p, ptn(64), true)
++				mustPanic(t, func() { e.HandshakeComponents(tc.comps, tc.th) })
++				if e.h != nil || e.binder != nil || e.ended {
++					t.Fatal("failed HandshakeComponents mutated EarlyStage")
++				}
++				e.BinderKey(true)
++				e.Handshake(ptn(32), ptn(64)).Destroy()
++			}
++
++			// Oversized th in Application must not retire HandshakeStage.
++			h := NewEarlyStage(p, nil, false).Handshake(ptn(32), ptn(64))
++			mustPanic(t, func() { h.Application(ptn(65536)) })
++			if h.h == nil || h.leaves == nil {
++				t.Fatal("failed Application retired HandshakeStage")
++			}
++			h.Application(ptn(64)).Destroy()
++
++			// If st.DeriveN panics after Ratchet inside Application, st must be destroyed.
++			h2 := NewEarlyStage(p, nil, false).Handshake(ptn(32), ptn(64))
++			wrapped := &failingRatchetEngine{Engine: h2.h}
++			h2.h = wrapped
++			mustPanic(t, func() { h2.Application(ptn(64)) })
++			if !wrapped.ratchetedDestroyed {
++				t.Fatal("Application leaked ratcheted engine on DeriveN panic")
++			}
++			if wrapped.ratcheted != nil {
++				assertRetiredEngine(t, wrapped.ratcheted)
++			}
++		})
++	}
++}
 diff --git a/src/crypto/tls/internal/tls13dec/schedule.go b/src/crypto/tls/internal/tls13dec/schedule.go
 new file mode 100644
-index 0000000..3a9dfb7
+index 0000000..f304070
 --- /dev/null
 +++ b/src/crypto/tls/internal/tls13dec/schedule.go
-@@ -0,0 +1,288 @@
+@@ -0,0 +1,317 @@
 +// Copyright 2026 The Go Authors. All rights reserved.
 +// Use of this source code is governed by a BSD-style
 +// license that can be found in the LICENSE file.
@@ -3737,12 +3905,13 @@ index 0000000..3a9dfb7
 +// EarlyStage keeps the pre-ratchet 0-RTT branch and the successor engine.
 +// The binder and early tuple are evaluated once and returned as copies.
 +type EarlyStage struct {
-+	e, e0, h    Engine
-+	psk, ended  bool
-+	binderLabel string
-+	binder      []byte
-+	early       [][]byte
-+	earlyTH     []byte
++	e, e0, h     Engine
++	psk, ended   bool
++	earlyRetired bool
++	binderLabel  string
++	binder       []byte
++	early        [][]byte
++	earlyTH      []byte
 +}
 +
 +func NewEarlyStage(p *Profile, psk []byte, earlyData bool) *EarlyStage {
@@ -3767,15 +3936,22 @@ index 0000000..3a9dfb7
 +}
 +func (e *EarlyStage) earlyTraffic(th []byte) [][]byte {
 +	e.requireLive()
++	if e.earlyRetired {
++		panic("tls13dec: early traffic retired")
++	}
 +	if e.early == nil {
 +		if e.e0 == nil {
 +			panic("tls13dec: early traffic is not possible")
 +		}
++		if len(th) > maxFrame {
++			panic("tls13dec: early checkpoint exceeds frame limit")
++		}
++		early := e.e0.FinalN([]output{{"cet", SecretSize}, {"ees", SecretSize}}, th)
++		e.e0 = nil
 +		if e.h == nil {
 +			clear(e.BinderKey(false))
 +		}
-+		e.early = e.e0.FinalN([]output{{"cet", SecretSize}, {"ees", SecretSize}}, th)
-+		e.e0 = nil
++		e.early = early
 +		e.earlyTH = bytes.Clone(th)
 +	} else if !bytes.Equal(th, e.earlyTH) {
 +		panic("tls13dec: early checkpoint changed")
@@ -3819,23 +3995,26 @@ index 0000000..3a9dfb7
 +	e.clear()
 +}
 +
-+// DestroyEarlyData retires the pending 0-RTT branch when early data is
-+// ruled out. It leaves the binder and handshake successor available.
++// DestroyEarlyData retires the pending 0-RTT branch and any cached early
++// secrets when early data is ruled out. It leaves the binder and handshake
++// successor available.
 +func (e *EarlyStage) DestroyEarlyData() {
 +	if e.e0 != nil {
 +		e.e0.Destroy()
 +		e.e0 = nil
 +	}
++	for _, leaf := range e.early {
++		clear(leaf)
++	}
++	e.early = nil
++	clear(e.earlyTH)
++	e.earlyTH = nil
++	e.earlyRetired = true
 +}
 +func (e *EarlyStage) clear() {
 +	e.DestroyEarlyData()
 +	clear(e.binder)
 +	e.binder = nil
-+	for _, leaf := range e.early {
-+		clear(leaf)
-+	}
-+	e.early = nil
-+	e.earlyTH = nil
 +	e.ended = true
 +}
 +func (e *EarlyStage) Handshake(dhe, th []byte) *HandshakeStage {
@@ -3847,6 +4026,14 @@ index 0000000..3a9dfb7
 +}
 +func (e *EarlyStage) HandshakeComponents(components [][]byte, th []byte) *HandshakeStage {
 +	e.requireLive()
++	for _, component := range components {
++		if len(component) > maxFrame {
++			panic("tls13dec: shared secret component exceeds frame limit")
++		}
++	}
++	if len(th) > maxFrame {
++		panic("tls13dec: handshake checkpoint exceeds frame limit")
++	}
 +	if e.h == nil {
 +		if e.psk {
 +			clear(e.BinderKey(false))
@@ -3892,13 +4079,23 @@ index 0000000..3a9dfb7
 +}
 +func (h *HandshakeStage) Application(th []byte) *AppStage {
 +	h.traffic()
++	if len(th) > maxFrame {
++		panic("tls13dec: application checkpoint exceeds frame limit")
++	}
 +	st := h.h.Ratchet()
 +	h.h = nil
 +	for _, leaf := range h.leaves {
 +		clear(leaf)
 +	}
 +	h.leaves = nil
++	ok := false
++	defer func() {
++		if !ok {
++			st.Destroy()
++		}
++	}()
 +	leaves := st.DeriveN([]output{{"cat", SecretSize}, {"sat", SecretSize}, {"exs", SecretSize}}, th)
++	ok = true
 +	return &AppStage{t: st, leaves: leaves}
 +}
 +
