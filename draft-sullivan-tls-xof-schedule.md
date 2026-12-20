@@ -1212,30 +1212,46 @@ Dependency:
   up to the instantiation.
 
 Pseudorandomness:
-: Outputs of calls with distinct framed inputs are jointly pseudorandom,
-  under this document's primitive assumptions and within the query
-  bounds the instantiation states ({{cryptographic-analysis}} for the
-  XOF instantiation).  For each challenged output, at least one secret
-  input on which it depends is sampled independently, with min-entropy
-  at the target security level ({{psk-entropy}}) conditioned on the
-  adversary's view.  No secret input of a challenged output is disclosed
-  or is itself challenged, and no value computed from a challenged
-  output is disclosed.
+: Across calls with distinct engine operation transcripts or distinct
+  call arguments, outputs are jointly indistinguishable from independent
+  uniform strings under this document's primitive assumptions and query
+  bounds ({{cryptographic-analysis}} for the XOF instantiation).
+  Disjoint slices within a single DeriveN or FinalN call are likewise
+  jointly pseudorandom.  Revealing a value computed from one slice (such
+  as handshake verify_data from "fin" or record ciphertexts from "key")
+  therefore leaves unchallenged sibling slices (such as "key" or "upd")
+  pseudorandom.  Seeding a fresh engine with an unchallenged derived
+  secret via Init(derived_output) (as in KeyUpdate and TLS-Exporter)
+  preserves this guarantee inductively.  In a stateless instantiation
+  such as the XOF instantiation, Derive and Final over the same engine
+  state and arguments yield identical outputs; stateful instantiations
+  MAY separate them.
 
-  The shared secret has no such min-entropy given the public key shares.
-  For it, pseudorandomness needs a reduction to the key exchange's own
-  assumption, which is among the analysis {{open-analysis}} lists as not
-  yet established.  The conditions also do not cover an output whose
-  other secret inputs are disclosed, such as a PSK, or one component of
-  a hybrid shared secret.  Secrecy from the remaining shared secret then
-  rests on that same open analysis.
+  This guarantee requires that each challenged output (or its
+  uncompromised ancestor in an Init chain) depend on at least one secret
+  input sampled independently with initial min-entropy at the target
+  security level ({{psk-entropy}}) in the idealized oracle model.  This
+  initial min-entropy is evaluated before protocol outputs derived from
+  that secret are observed on the wire, because observing a 512-bit PSK
+  binder or an ECH HPKE ciphertext fixes the secret
+  information-theoretically and reduces wire-conditioned min-entropy to
+  zero.  No secret input on the challenged output's path may be directly
+  disclosed or itself challenged, and no value computed from the
+  challenged slice itself may be disclosed.  Where secrecy rests on a
+  computationally hidden input rather than an independently sampled PSK
+  (an asymmetric shared_secret, an uncompromised hybrid component, or
+  ClientHelloInner.random under ECH HPKE), pseudorandomness requires a
+  reduction to the key exchange's or HPKE's active-attack assumption
+  (such as oracle CDH or IND-CCA; {{open-analysis}}).
 
 Ratchet boundary:
-: Once the old engine and every Clone of it are erased, the new engine's
-  state does not give the earlier stage's outputs or secret inputs.  It
-  rests on a secret input of the earlier stage with min-entropy at the
-  target security level, or, where that input is the shared secret, on
-  the key exchange's own assumption ({{open-analysis}}).  This is the
+: Once the old engine and every Clone of it are erased, earlier-stage
+  outputs not already disclosed remain indistinguishable from uniform
+  given the post-ratchet engine's state, and that state does not enable
+  recovery of earlier-stage secret inputs.  This guarantee rests on an
+  uncompromised earlier-stage secret having initial min-entropy at the
+  target security level, or on the key exchange's assumption when
+  secrecy comes from shared_secret ({{open-analysis}}).  This is the
   intended guarantee, under the qualifications of
   {{erasure-boundaries}}.
 
@@ -1521,8 +1537,10 @@ The XOF instantiation implements {{dec-interface}} with one XOF call per
 Derive or DeriveN.  Its two profiles differ only in their XOF and
 underlying permutation ({{turboshake-profile}}, {{shake-profile}}).
 They frame the same schedule_label and are separated by their XOF, not
-by that label.  {{domain-separation}} covers separation from other uses
-of the same XOF, including the transcript hash.
+by that label.  {{domain-separation}} covers separation across schedule
+paths and from TranscriptHash; separation from unrelated protocols
+sharing SHAKE256 or TurboSHAKE256 relies on the framed schedule_label
+prefix remaining disjoint from those protocols' own domain separation.
 
 Init and Absorb build the framed sequence of {{dec-interface}}.  The
 profile's DF(S, L) is its XOF over that sequence and returns L octets
@@ -2097,23 +2115,37 @@ binder.  {{test-vectors}} carries no message-level trace yet.
 ## KDF Separation {#profile-separation}
 
 In the XOF instantiation, TLS13_TURBOSHAKE256 and TLS13_SHAKE256 frame
-the same schedule_label, so their inputs can coincide.  They run
-different permutations, the 12-round Keccak-p\[1600,12\] and the
-24-round Keccak-f\[1600\], though the first is the last 12 rounds of the
-second ({{FIPS202}}, Sections 3.3 and 3.4).  Most secret inputs are
-bound to a single KDF ({{governing-profile}}).  For those secrets,
-coincident framed inputs do not by themselves expose either secret if
-both XOFs jointly behave as independent random oracles and each secret
-is unpredictable to the adversary ({{cryptographic-analysis}}).
+the same schedule_label and use the same 0x1F sponge domain suffix, so
+their inputs can coincide.  They run different permutations, the
+12-round Keccak-p\[1600,12\] and the 24-round Keccak-f\[1600\], where
+the first is the last 12 rounds of the second ({{FIPS202}}, Sections 3.3
+and 3.4).  Cross-profile separation on coinciding inputs therefore rests
+on the explicit joint assumption that SHAKE256 and TurboSHAKE256 behave
+jointly as independent random oracles ({{primitive-assumptions}}), which
+goes beyond each XOF's standalone flat sponge claim.
 
-An external PSK used under both profiles is the exception.  For an
-imported PSK, {{psk-importer}} requires a separate ipsk per target_kdf,
-but the epsk beneath them is one secret, absorbed under both
-permutations.  Raw external PSK reuse also shares a secret between
-profiles.  A deployment that negotiates TLS13_SHAKE256 for its larger
-round margin ({{shake-sec}}) does not gain that separation for such a
-PSK.  A deployment that provisions a separate external PSK per KDF,
-rather than using one under both, has no secret in common between them.
+Although most schedule secrets are bound to a single KDF
+({{governing-profile}}), secrets can still cross KDF boundaries in
+several ways:
+
+- External PSKs:  a raw external PSK used under multiple KDFs, or an
+  epsk imported via {{psk-importer}} into both profiles (or alongside
+  TLS 1.3 HKDF_SHA256 or HKDF_SHA384), feeds one underlying secret into
+  multiple KDFs.
+- ECH ClientHelloInner.random:  if an active network adversary replays a
+  ClientHelloOuter carrying an ECH payload to servers that select
+  different KDFs (or HKDF), the same ClientHelloInner.random keys ECH
+  confirmation derivations under different KDFs ({{ech-generic}}).
+- Reused key shares:  forked handshakes, retries reusing a client key
+  share across servers selecting different KDFs, or semi-ephemeral key
+  shares can produce the same asymmetric shared_secret under multiple
+  KDFs.
+
+Where a deployment negotiates TLS13_SHAKE256 for its larger round margin
+({{shake-sec}}), reusing any such secret under TLS13_TURBOSHAKE256
+forfeits that margin for the shared secret.  Provisioning separate
+external PSKs per KDF and using fresh ephemeral key shares avoids
+sharing secrets across schedules.
 
 ## Downgrade Resistance {#downgrade-resistance}
 
@@ -2172,12 +2204,16 @@ controls message delivery, can supply dishonest PSKs and key shares, and
 can obtain output keys.  {{TLS13KS}} analyzes the secrecy of the key
 schedule's output keys, not authentication.  Authentication of peer
 identity remains outside the cipher suite, as in TLS 1.3.  The schedule
-must provide indistinguishability of record keys and exporter outputs
-under the chosen AEAD, integrity of the handshake transcript through
-Finished and binder verification, separation of application traffic
-secrets from a compromised handshake traffic secret once the asymmetric
-shared secret is used, and the TLS 1.3 0-RTT replay model when early
-data is accepted.
+must provide indistinguishability of record keys and exporter outputs,
+and integrity of the handshake transcript through Finished and binder
+verification.  It must also provide key separation across stages and
+directions:  in both PSK-only and key-exchange modes, compromising a
+handshake traffic secret does not reveal application traffic secrets,
+and vice versa.  When an ephemeral asymmetric key exchange is used, it
+must provide forward secrecy against later compromise of long-term PSKs
+or authentication keys, and across ratchet and key-update erasure
+boundaries ({{erasure-boundaries}}).  When early data is accepted, it
+retains the TLS 1.3 0-RTT replay model.
 
 ### Primitive Assumptions {#primitive-assumptions}
 
@@ -2211,22 +2247,30 @@ attacks whose complexity is already below 2^(c/2) on a RO.
 
 In the sequel, we assume that the profile's XOF, and therefore the XOF
 instantiation, is as secure as claimed and discussed above, and
-therefore reason on the usage of the XOF as that of a RO.
+therefore reason on the usage of the XOF as that of a RO.  When
+analyzing deployments where both profiles may run over overlapping
+inputs or shared secrets ({{profile-separation}}), we additionally
+assume that SHAKE256 and TurboSHAKE256 jointly behave as independent
+random oracles, since both share schedule_label and the 0x1F domain
+suffix.
 
 ### Primitive Usage
 
-In the XOF instantiation, every Derive, DeriveN, Final, or FinalN is a
-single call DF(S, L), where seq(S) is injectively framed
-({{domain-separation}}), so calls with different inputs query the oracle
-at different points, and the outputs of one DeriveN are disjoint slices
-of one answer.  In the random-oracle game, an adversary that never
-queries a string carrying the secret cannot distinguish those outputs
-from independent uniform strings.  For a secret with h bits of
-min-entropy conditioned on the adversary's view, the chance of such a
-query is at most q / 2^h in q queries.  For an external PSK with 256
-bits of min-entropy ({{psk-entropy}}), that is q / 2^256.  These are
-bounds in that game, subject to the flat sponge claim
-({{primitive-assumptions}}), not bounds for the complete protocol.
+In the XOF instantiation, each output operation makes one DF(S, L) query
+over an injectively framed seq(S) ({{domain-separation}}).  Distinct
+inputs therefore query the oracle at distinct points, and multi-output
+calls return disjoint slices of one answer.  In the random-oracle game,
+an adversary that never queries a string carrying the secret cannot
+distinguish those outputs from independent uniform strings.  For a
+single target secret with h bits of initial min-entropy (before protocol
+outputs derived from it are observed), the chance of such a query is at
+most q / 2^h in q queries (q / 2^256 for an external PSK meeting
+{{psk-entropy}}).  Across u independent targets, multi-target scaling
+raises this search term to at most u * q / 2^h.  In the concrete sponge
+construction, the global capacity collision bound adds an O(q_p^2 / 2^c)
+term (with c = 512) over all q_p permutation calls ({{BDPV08}},
+{{primitive-assumptions}}).  These are bounds in that game, subject to
+the flat sponge claim, not bounds for the complete protocol.
 
 If the DeriveN answer is uniform, revealing some slices leaves the
 others uniform and independent, provided the adversary has not queried
@@ -2256,6 +2300,14 @@ The uniformity of finished_key to an adversary depends on that of the
 secrets beneath it.  A finished_key derived from a guessable external
 PSK is not uniform to the adversary ({{psk-entropy}}).
 
+Finished, PSK binder, Exported Authenticator MACs, and
+CertificateVerify signatures authenticate a TranscriptHash digest rather
+than the raw handshake or authenticator messages.  Transcript integrity
+therefore also requires collision resistance and second-preimage
+resistance of TranscriptHash.  With a 512-bit output and 512-bit sponge
+capacity, the flat sponge claim ({{primitive-assumptions}}) gives
+256-bit security against both collisions and second preimages.
+
 If the ECH confirmation Final output ({{ech-generic}}) is pseudorandom,
 a network attacker without ClientHelloInner.random guesses the 8 octets
 with probability at most 2^-64 per attempt, plus its advantage in
@@ -2263,17 +2315,36 @@ distinguishing the output from random.
 
 ### Derivation Graph {#derivation-graph}
 
-The stage trunks E, H, and T and the ratchet residues map to TLS 1.3's
-Early/Handshake/Main Secrets and its unnamed "derived" salt as
-{{stage-secrets}} and {{xof-instantiation}} set out.  DeriveN also
-combines sibling sites into one query.  The map is onto rather than one
-to one:  this document derives key_block once and slices the record key
-and IV from it, where TLS 1.3 derives each at its own site.  It is
-structural and does not carry the TLS 1.3 proof.
+TLS 1.3's Early, Handshake, and Main Secrets and its unnamed "derived"
+salts correspond to the stage trunks E, H, and T and the XOF
+instantiation's ratchet residues ({{stage-secrets}},
+{{xof-instantiation}}).  Mapping TLS 1.3's derivation sites to this
+document's calls is surjective (onto) rather than one to one:  DeriveN
+and FinalN combine sibling sites into a single call, and key_block
+replaces separate "key" and "iv" derivations.
+
+Several structural divergences from the TLS 1.3 key-schedule graph
+analyzed in {{TLS13KS}} also arise:
+
+- When a PSK is present, H is produced by the carrying Ratchet that also
+  outputs binder_key, so H shares a call with binder_key and depends on
+  binder_label.
+- Handshake finished_key and each application successor secret ("upd")
+  share a FinalN call with key_block and therefore depend on Nk + Nn.
+- In a stateful instantiation of {{dec-interface}} (such as
+  {{duplex-instantiation}}), a Derive or DeriveN mutates the stage
+  engine, so T depends on TH_SH (and earlier-stage Derive calls),
+  whereas in TLS 1.3 and the XOF instantiation the Main Secret and T
+  bind no transcript directly.
+
+This correspondence is structural and does not by itself transfer the
+{{TLS13KS}} proof.
 
 ### What Is Not Yet Established {#open-analysis}
 
-This schedule does not yet have an analysis equivalent to {{TLS13KS}}.
+This schedule does not yet have an analysis equivalent to {{TLS13KS}},
+and any proof must account for both the dec engine chaining and the
+structural divergences listed in {{derivation-graph}}.
 
 {{TLS13KS}} is proved over discrete extract-and-expand nodes, not over a
 dec engine carried across each stage.  The cross-stage chaining needs
@@ -2304,19 +2375,19 @@ intervening blocks are known.
 In the XOF instantiation, a Ratchet breaks the chain because its squeeze
 returns a function of the state, not the state itself.  In the
 random-oracle game ({{primitive-assumptions}}), recovering it requires a
-query on the secret-bearing input.  A boundary mixing an asymmetric
-shared_secret relies instead on the exchange's computational hardness
-and the open chaining analysis ({{open-analysis}}), not on
-information-theoretic entropy given the public key shares.  The
-early-to-handshake boundary carries only the PSK, so its one-wayness
-depends on the PSK's min-entropy ({{psk-entropy}}):  a low-entropy
-external PSK earns no forward secrecy there from that boundary alone.  A
-PSK-only handshake absorbs no asymmetric shared secret at all
-({{absent-empty}}), so every boundary has the same PSK-entropy
-limitation.  The duplex instantiation continues the state instead of
-reseeding from a squeeze.  It ends a Ratchet on an engine that holds a
-secret with calls of its own ({{duplex-boundaries}}), and has the same
-PSK-entropy limitation.
+query on the secret-bearing input.  At the handshake boundary, secrecy
+from an asymmetric shared_secret relies on the key exchange's
+computational hardness rather than information-theoretic entropy
+({{open-analysis}}).  The early-to-handshake boundary carries only the
+PSK, so its one-wayness depends on the PSK's min-entropy
+({{psk-entropy}}):  a low-entropy external PSK earns no forward secrecy
+there from that boundary alone.  A PSK-only handshake absorbs no
+asymmetric shared secret at all ({{absent-empty}}), so every boundary
+has the same PSK-entropy limitation.  The non-normative duplex
+instantiation of {{duplex-instantiation}} continues the sponge state
+instead of reseeding from a squeeze; it ends a Ratchet on a
+secret-bearing engine with dedicated closing calls
+({{duplex-boundaries}}) and shares the same PSK-entropy limitation.
 
 The one-wayness argument is conditional on erasing the old trunk.  The
 squeeze does not erase it.
@@ -2330,10 +2401,10 @@ SHOULD follow them as its platform allows.
 In the XOF instantiation, a stage trunk should not outlive that stage's
 ratchet, should not be retained as a successor across a ratchet, and
 should not be serialized, exported, or compared.  A Clone taken for an
-optional output, such as E0, should be erased after its Final or as soon
-as that output is ruled out.  Handshake-stage traffic secrets and record
-keys should be destroyed when their TLS 1.3 analogues would be, and each
-stage secret once the next stage has absorbed it.
+optional output, such as E0, should be erased after its Final or FinalN,
+or as soon as that output is ruled out.  Handshake-stage traffic secrets
+and record keys should be destroyed when their TLS 1.3 analogues would
+be, and each stage secret once the next stage has absorbed it.
 
 For DTLS, destruction of epoch material is subject to the retention
 requirements in {{dtls}}.
@@ -2348,9 +2419,13 @@ output tuples should be erased after their slices have been distributed.
 Unused successor secrets should be erased when the connection closes,
 subject to the DTLS retention rules above.  Compromise of a live
 accumulator yields that stage's underived leaves, as compromise of a
-stage secret does in TLS 1.3.  With the preceding state and other
-absorbed blocks known, invertibility can also expose an absorbed
-asymmetric shared secret.
+stage secret does in TLS 1.3.  Moreover, a live handshake accumulator H
+can directly expose an absorbed asymmetric shared secret:  with a
+32-octet shared secret, H holds only 120 octets (below the 136-octet
+rate), so the secret remains unpermuted in the input buffer; for longer
+or hybrid inputs that cross a rate block, permutation invertibility
+still exposes absorbed blocks if the preceding state and remaining
+blocks are known.
 
 On platforms that cannot guarantee erasure these erasure rules are best
 effort ({{implementation-considerations}}).
@@ -2395,6 +2470,10 @@ frame(schedule_label)  = uint16(6) || "tls13 "
 ~~~~
 
 The first octet separates a keyed sequence from the transcript hash.
+Separation from unrelated protocols that invoke SHAKE256 or
+TurboSHAKE256 with the same 0x1F suffix is not guaranteed by framing
+alone and relies on those protocols not emitting inputs that begin with
+frame(schedule_label) or "tls13 hash".
 
 ## Per-Profile Considerations {#per-profile-considerations}
 
@@ -3342,11 +3421,11 @@ framed as in the XOF instantiation.  The operation makes one call per
 last passes D = trailer(E, 1), with E = 3 for Derive and DeriveN, 5 for
 Final and FinalN, 6 for a Ratchet's absorb-only and closing calls, and 9
 for a Ratchet's release call.  An empty X is one empty block.  This
-profile limits X to 8192 octets, FlightDeck's chunk size, and refuses a
-longer X, leaving the engine unchanged, so FlightDeck's chunking is not
-used.  Every input in {{duplex-cost}} and {{duplex-vectors}} fits.  A
-long exporter label or external PSK can exceed the limit, and this
-profile refuses such a call.
+instantiation limits X to 8192 octets, FlightDeck's chunk size, and
+refuses a longer X, leaving the engine unchanged, so FlightDeck's
+chunking is not used.  Every input in {{duplex-cost}} and
+{{duplex-vectors}} fits.  A long exporter label or external PSK can
+exceed the limit, and this instantiation refuses such a call.
 
 | Call | D | Trailer byte, full block | Trailer byte, padded block |
 |---|---|---|---|
@@ -3357,6 +3436,10 @@ profile refuses such a call.
 | Any block before the last | 1 | 3 | 2 |
 | Counter block | 2 | 6 | 4 |
 {: #duplex-trailer-table title="Duplex Trailer Bytes"}
+
+The padded-block trailer values 2 and 4 in {{duplex-trailer-table}} are
+unreachable in this instantiation because non-last input blocks and
+128-octet counter blocks are always full.
 
 By Lemma 2 of {{DHMVV25}}, the output of each underlying call is a
 TurboSHAKE256 output over a recursive encoding of that call's input
@@ -3409,8 +3492,12 @@ and its inner part is the trailer position and the capacity.
 
 A Ratchet's outputs are short when they total at most 64 octets.  Its
 release call frames its descriptors as Derive or DeriveN would, without
-the "drv" descriptor of the XOF instantiation.  A Ratchet with outputs
-on an engine that holds no secret is refused.  The first-block limits of
+the "drv" descriptor of the XOF instantiation; as required by
+{{dec-interface}}, "drv" is rejected as a caller label across all output
+operations and carrying Ratchets.  A Ratchet with outputs on an engine
+that holds no secret is refused.  A plain Ratchet on an engine that
+holds no secret makes no permutation call, leaving the public state and
+pending input unchanged across the stage transition.  The first-block limits of
 {{duplex-ops-table}} apply to the total output of a DeriveN.  A
 DeriveN's outputs are cut in order from one stream: the first block,
 then FlightDeck's counter blocks in counter order.  Counter block n, for
@@ -3426,31 +3513,43 @@ call takes an empty input.  Both release nothing.
 
 ## Stage Boundaries {#duplex-boundaries}
 
-Anyone holding a state can run Keccak-p backward through the last call.
-That gives the previous state's inner part, but not its outer part,
-which the last call's input overwrote.  Going further back needs that
-outer part in full.  Anything computed from the reached inner part and
-public input is still exposed.  That includes a FlightDeck counter
-block, and a Final with public input on a Clone of that state.
+Anyone holding a state can run Keccak-p\[1600,12\] backward through the
+last call.  That recovers the inner part of the state before that call,
+but not its outer part, which the last call's input overwrote.  Walking
+further back requires that full outer part, while anything computed from
+the reached inner part and public input (such as a FlightDeck counter
+block, or a Final with public input on a Clone of that state) remains
+exposed.
 
 A Ratchet on an engine that holds a secret therefore ends with two calls
-that release nothing beyond its own outputs.  The first is its release
-call when the Ratchet carries outputs and they are short.  Otherwise the
-first is an absorb-only call, made after any release call.  The second
-is a closing call.  The walk back from the new state then reaches only
-the inner part of the state after the first of these calls.  No other
-call reads that state.  At least 64 octets of its outer part are never
-released, so this walk stops there even when the Ratchet's own outputs
-are known.
+that release nothing beyond its own outputs:  for a short-output Ratchet
+(at most 64 octets), the release call followed by a closing call;
+otherwise, an absorb-only call (after any release call) followed by a
+closing call.  Inverting the closing call from the post-ratchet state
+reaches only the 576-bit inner output of the preceding call (octets 128
+to 199), leaving at least 64 octets of its outer part unreleased.
 
-Derive, Final, and a Ratchet's release call each use a trailer of their
-own, and a Ratchet's absorb-only and closing calls share a fourth.  With
-one trailer for Derive and the release call, a Clone could repeat the
-release call as a Derive.  It could then run a Final with public input
-from the state the walk reaches.
+Backward security across a short-output Ratchet therefore relies on the
+hardness of partial-state inversion (constrained-input
+constrained-output, CICO) on 12-round Keccak-p\[1600,12\].  Inverting
+the closing call exposes the 576-bit inner output of the release call
+alongside known framed input, the known zero initial capacity, and
+either the 512-bit binder_key or the wire PSK binder MAC.  This
+internal-state assumption is strictly stronger than TurboSHAKE256's
+black-box flat sponge claim and does not follow from Lemma 2 of
+{{DHMVV25}}.
 
-The two calls aim at the Ratchet boundary of {{dec-interface}}, under
-its qualifications.
+Derive, Final, and a Ratchet's release call each use a distinct trailer,
+and a Ratchet's absorb-only and closing calls share a fourth; reusing
+Derive's trailer for the release call would let a Clone replay the
+release call as a Derive and evaluate a public-input Final from the
+reached inner state.  Note also that on live T after DeriveN(T, \[("cat",
+64), ("sat", 64), ("exs", 64)\], TH_SF), T's 128-octet outer state holds
+c_ap_traffic || s_ap_traffic directly until Final(T, "rss", TH_CF)
+overwrites it and retires T.
+
+The two-call Ratchet aims at the Ratchet boundary of {{dec-interface}},
+under its qualifications.
 
 ## Cost {#duplex-cost}
 
