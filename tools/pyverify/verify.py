@@ -204,9 +204,15 @@ def absorb(d, tag, v):
     return d
 
 
-def derive(p, d, label, context=None, l=SECRET_LEN):
+REGISTERED_LABELS = set(b"ebk ibk rbk drv cet ees cht sht cat sat exs rss fin "
+                        b"mac key upd rsp exl exp ipk eca hca snk".split())
+PUBLIC_LABELS = REGISTERED_LABELS - {b"drv"}
+
+
+def _derive(p, d, label, context=None, l=SECRET_LEN, *, _allow_drv=False):
     seq = _sequence(d)
-    if label not in REGISTERED_LABELS:
+    allowed = REGISTERED_LABELS if _allow_drv else PUBLIC_LABELS
+    if label not in allowed:
         raise ValueError("invalid output label")
     if not 1 <= l <= 65535:
         raise ValueError("invalid output length")
@@ -216,24 +222,25 @@ def derive(p, d, label, context=None, l=SECRET_LEN):
     return p.df(seq, l)
 
 
+def derive(p, d, label, context=None, l=SECRET_LEN):
+    return _derive(p, d, label, context, l)
+
+
 def final(p, d, label, context=None, l=SECRET_LEN):
     value = derive(p, d, label, context, l)
     d["input"] = None
     return value
 
 
-REGISTERED_LABELS = set(b"ebk ibk rbk drv cet ees cht sht cat sat exs rss fin "
-                        b"mac key upd rsp exl exp ipk eca hca snk".split())
-
-
-def derive_n(p, d, descriptors, context=None):
+def _derive_n(p, d, descriptors, context=None, *, _allow_drv=False):
     """Encode a fixed ordered list, squeeze once, then split at sums."""
     prefix = _sequence(d)
     specs = tuple(descriptors)
     if not 2 <= len(specs) <= 65535:
         raise ValueError("descriptor count must fit uint16 and exceed one")
     labels, sizes = zip(*specs)
-    if len(set(labels)) != len(labels) or not set(labels) <= REGISTERED_LABELS:
+    allowed = REGISTERED_LABELS if _allow_drv else PUBLIC_LABELS
+    if len(set(labels)) != len(labels) or not set(labels) <= allowed:
         raise ValueError("labels must be distinct registered labels")
     if any(not 1 <= n <= 65535 for n in sizes) or sum(sizes) > 65535:
         raise ValueError("invalid individual or total output length")
@@ -242,6 +249,10 @@ def derive_n(p, d, descriptors, context=None):
     stream = p.df(prefix + multi_tail(specs), sum(sizes))
     bounds = [0, *itertools.accumulate(sizes)]
     return tuple(stream[a:b] for a, b in zip(bounds, bounds[1:]))
+
+
+def derive_n(p, d, descriptors, context=None):
+    return _derive_n(p, d, descriptors, context)
 
 
 def final_n(p, d, descriptors, context=None):
@@ -253,11 +264,16 @@ def final_n(p, d, descriptors, context=None):
 def ratchet(p, d, descriptors=None):
     _sequence(d)
     if descriptors is None:
-        residue = derive(p, d, b"drv")
+        residue = _derive(p, d, b"drv", _allow_drv=True)
         outputs = ()
     else:
+        specs = tuple(descriptors)
+        if not 1 <= len(specs) < 65535:
+            raise ValueError("carrying Ratchet descriptor count out of range")
+        if any(label == b"drv" for label, _ in specs):
+            raise ValueError("Ratchet output label drv is reserved")
         # The augmented list, including the residue, obeys DeriveN's rules.
-        values = derive_n(p, d, [*descriptors, (b"drv", SECRET_LEN)])
+        values = _derive_n(p, d, [*specs, (b"drv", SECRET_LEN)], _allow_drv=True)
         outputs, residue = values[:-1], values[-1]
     successor = init(residue, d["schedule_label"])
     successor["ctag"] = b"th__"   # Ratchet returns a live stage trunk

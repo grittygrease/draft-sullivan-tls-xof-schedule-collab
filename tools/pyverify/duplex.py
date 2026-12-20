@@ -25,7 +25,7 @@ Every Keccak-p call can be recorded in a Trace in the JSON shape fixed by tools/
 import hashlib
 import itertools
 
-from verify import (REGISTERED_LABELS, SCHEDULE_LABEL, DTLS_SCHEDULE_LABEL, SECRET_LEN, FLEN,
+from verify import (PUBLIC_LABELS, SCHEDULE_LABEL, DTLS_SCHEDULE_LABEL, SECRET_LEN, FLEN,
                     emit_vector_schedule, frame, keccak_p, multi_tail, single_tail, u16)
 
 ROUNDS = 12                 # Keccak-p[1600,12]
@@ -141,7 +141,7 @@ def _check_descriptors(specs, minimum):
         raise ValueError("descriptor count out of range")
     labels = [label for label, _ in specs]
     sizes = [n for _, n in specs]
-    if len(set(labels)) != len(labels) or not set(labels) <= REGISTERED_LABELS:
+    if len(set(labels)) != len(labels) or not set(labels) <= PUBLIC_LABELS:
         raise ValueError("labels must be distinct registered labels")
     if any(not 1 <= n <= 65535 for n in sizes) or sum(sizes) > 65535:
         raise ValueError("invalid individual or total output length")
@@ -239,7 +239,7 @@ class DuplexEngine:
 
     def derive(self, label, context=None, l=SECRET_LEN, _e=E_DERIVE, _op="derive"):
         self._live()
-        if label not in REGISTERED_LABELS:
+        if label not in PUBLIC_LABELS:
             raise ValueError("invalid output label")
         _check_length(l)
         x = self.pending + self._context(context) + single_tail(label, l)
@@ -267,8 +267,6 @@ class DuplexEngine:
         self._live()
         specs = None if descriptors is None else tuple(descriptors)
         sizes = None if specs is None else _check_descriptors(specs, 1)
-        if specs is not None and any(label == b"drv" for label, _ in specs):
-            raise ValueError("Ratchet output label drv is reserved")
         if not self.secret:
             if specs is not None:
                 # Rule R gives no case for outputs from an engine without a secret (the appendix: every

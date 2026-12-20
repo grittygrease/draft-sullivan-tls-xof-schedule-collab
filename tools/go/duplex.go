@@ -237,7 +237,7 @@ func duplexSingleOutput(label string, lengths []int) []Output {
 // A single descriptor uses the Derive tail, including inside Ratchet.
 func (d *Duplex) inputFor(outputs []Output, context []byte, minimum int) ([]byte, int) {
 	d.requireLive()
-	total := validateOutputs(outputs, minimum, "duplex")
+	total := validateOutputs(outputs, minimum, "duplex", false)
 	if len(context) > maxFrame {
 		panic("duplex: context exceeds frame capacity")
 	}

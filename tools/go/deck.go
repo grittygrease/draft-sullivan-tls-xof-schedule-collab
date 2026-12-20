@@ -190,14 +190,14 @@ type Output struct {
 	Length int
 }
 
-func validateOutputs(outputs []Output, minimum int, prefix string) int {
+func validateOutputs(outputs []Output, minimum int, prefix string, allowDrv bool) int {
 	if len(outputs) < minimum || len(outputs) > maxFrame {
 		panic(prefix + ": descriptor count out of range")
 	}
 	seen := make(map[string]bool, len(outputs))
 	total := 0
 	for _, o := range outputs {
-		checkLabel(o.Label)
+		checkLabel(o.Label, allowDrv)
 		if seen[o.Label] || o.Length < 1 || o.Length > maxFrame-total {
 			panic(prefix + ": invalid descriptor length, sum, or duplicate")
 		}
@@ -226,8 +226,12 @@ func multiTail(seq []byte, outputs []Output) []byte {
 // output in descriptor order. Empty contexts are omitted. The parent
 // deck is unchanged. Each result owns its storage independently.
 func (d *Deck) DeriveN(outputs []Output, context []byte) [][]byte {
+	return d.deriveN(outputs, context, false)
+}
+
+func (d *Deck) deriveN(outputs []Output, context []byte, allowDrv bool) [][]byte {
 	d.requireLive()
-	total := validateOutputs(outputs, 2, "tls13deck")
+	total := validateOutputs(outputs, 2, "tls13deck", allowDrv)
 	seq := append([]byte(nil), d.seq...)
 	if len(context) != 0 {
 		seq = frame(seq, []byte(d.ctag))
@@ -252,11 +256,14 @@ const (
 	ctagContext    = "ctx_"
 )
 
-func checkLabel(label string) {
+func checkLabel(label string, allowDrv bool) {
+	if label == "drv" && allowDrv {
+		return
+	}
 	switch label {
-	case "ebk", "ibk", "rbk", "drv", "cet", "ees", "cht", "sht", "cat", "sat", "exs", "rss", "fin", "mac", "key", "upd", "rsp", "exl", "exp", "ipk", "eca", "hca", "snk":
+	case "ebk", "ibk", "rbk", "cet", "ees", "cht", "sht", "cat", "sat", "exs", "rss", "fin", "mac", "key", "upd", "rsp", "exl", "exp", "ipk", "eca", "hca", "snk":
 	default:
-		panic("tls13deck: unregistered output label")
+		panic("tls13deck: unregistered or reserved output label")
 	}
 }
 
@@ -264,6 +271,10 @@ func checkLabel(label string) {
 // of the framed path, leaving the engine unchanged. The default output
 // length is SecretLen; nil and empty contexts both omit the context.
 func (d *Deck) Derive(label string, context []byte, lengths ...int) []byte {
+	return d.derive(label, context, false, lengths...)
+}
+
+func (d *Deck) derive(label string, context []byte, allowDrv bool, lengths ...int) []byte {
 	d.requireLive()
 	l := SecretLen
 	if len(lengths) > 1 {
@@ -275,7 +286,7 @@ func (d *Deck) Derive(label string, context []byte, lengths ...int) []byte {
 	if l < 1 || l > maxFrame {
 		panic("tls13deck: output length out of range")
 	}
-	checkLabel(label)
+	checkLabel(label, allowDrv)
 	seq := make([]byte, len(d.seq), len(d.seq)+len(context)+len(label)+32)
 	copy(seq, d.seq)
 	if len(context) > 0 {
@@ -311,7 +322,7 @@ func (d *Deck) Clone() *Deck {
 // Ratchet crosses a stage boundary without carrying outputs. Its drv
 // residue seeds the next stage and never leaves this operation.
 func (d *Deck) Ratchet() *Deck {
-	residue := d.Derive("drv", nil)
+	residue := d.derive("drv", nil, true)
 	return d.ratchetResidue(residue)
 }
 
@@ -323,10 +334,15 @@ func (d *Deck) RatchetN(outputs []Output) (*Deck, [][]byte) {
 	if len(outputs) < 1 || len(outputs) >= maxFrame {
 		panic("tls13deck: carrying Ratchet descriptor count out of range")
 	}
+	for _, o := range outputs {
+		if o.Label == "drv" {
+			panic("tls13deck: Ratchet output label drv is reserved")
+		}
+	}
 	augmented := make([]Output, len(outputs)+1)
 	copy(augmented, outputs)
 	augmented[len(outputs)] = Output{"drv", SecretLen}
-	values := d.DeriveN(augmented, nil)
+	values := d.deriveN(augmented, nil, true)
 	next := d.ratchetResidue(values[len(outputs)])
 	values[len(outputs)] = nil
 	return next, values[:len(outputs):len(outputs)]
