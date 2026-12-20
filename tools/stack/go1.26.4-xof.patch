@@ -1,5 +1,5 @@
 diff --git a/src/crypto/tls/common.go b/src/crypto/tls/common.go
-index f6926f1a..0c21e658 100644
+index f6926f1..0c21e65 100644
 --- a/src/crypto/tls/common.go
 +++ b/src/crypto/tls/common.go
 @@ -129,6 +129,10 @@ const (
@@ -41,7 +41,7 @@ index f6926f1a..0c21e658 100644
  		autoSessionTicketKeys:               c.autoSessionTicketKeys,
  	}
 diff --git a/src/crypto/tls/conn.go b/src/crypto/tls/conn.go
-index cfadec68..4bf76faf 100644
+index cfadec6..4bf76fa 100644
 --- a/src/crypto/tls/conn.go
 +++ b/src/crypto/tls/conn.go
 @@ -11,6 +11,7 @@ import (
@@ -126,7 +126,7 @@ index cfadec68..4bf76faf 100644
  }
 diff --git a/src/crypto/tls/dec_early_branch_test.go b/src/crypto/tls/dec_early_branch_test.go
 new file mode 100644
-index 00000000..97400553
+index 0000000..9740055
 --- /dev/null
 +++ b/src/crypto/tls/dec_early_branch_test.go
 @@ -0,0 +1,136 @@
@@ -268,7 +268,7 @@ index 00000000..97400553
 +}
 diff --git a/src/crypto/tls/dec_evidence_test.go b/src/crypto/tls/dec_evidence_test.go
 new file mode 100644
-index 00000000..f8b02347
+index 0000000..f8b0234
 --- /dev/null
 +++ b/src/crypto/tls/dec_evidence_test.go
 @@ -0,0 +1,390 @@
@@ -664,7 +664,7 @@ index 00000000..f8b02347
 +}
 diff --git a/src/crypto/tls/dec_handshake_test.go b/src/crypto/tls/dec_handshake_test.go
 new file mode 100644
-index 00000000..cdd8033d
+index 0000000..cdd8033
 --- /dev/null
 +++ b/src/crypto/tls/dec_handshake_test.go
 @@ -0,0 +1,141 @@
@@ -811,7 +811,7 @@ index 00000000..cdd8033d
 +}
 diff --git a/src/crypto/tls/dec_negotiation_test.go b/src/crypto/tls/dec_negotiation_test.go
 new file mode 100644
-index 00000000..d24579f6
+index 0000000..d24579f
 --- /dev/null
 +++ b/src/crypto/tls/dec_negotiation_test.go
 @@ -0,0 +1,128 @@
@@ -944,7 +944,7 @@ index 00000000..d24579f6
 +	}
 +}
 diff --git a/src/crypto/tls/handshake_client.go b/src/crypto/tls/handshake_client.go
-index 7d4bd5bc..d9a956c6 100644
+index 7d4bd5b..d9a956c 100644
 --- a/src/crypto/tls/handshake_client.go
 +++ b/src/crypto/tls/handshake_client.go
 @@ -11,7 +11,6 @@ import (
@@ -1171,7 +1171,7 @@ index 7d4bd5bc..d9a956c6 100644
  	return m.updateBinders(pskBinders)
  }
 diff --git a/src/crypto/tls/handshake_client_tls13.go b/src/crypto/tls/handshake_client_tls13.go
-index 65177767..0effcaf3 100644
+index 6517776..0effcaf 100644
 --- a/src/crypto/tls/handshake_client_tls13.go
 +++ b/src/crypto/tls/handshake_client_tls13.go
 @@ -8,9 +8,7 @@ import (
@@ -1485,7 +1485,7 @@ index 65177767..0effcaf3 100644
  	session := c.sessionState()
  	session.secret = psk
 diff --git a/src/crypto/tls/handshake_messages.go b/src/crypto/tls/handshake_messages.go
-index aa0b7db7..ff4690ee 100644
+index aa0b7db..ff4690e 100644
 --- a/src/crypto/tls/handshake_messages.go
 +++ b/src/crypto/tls/handshake_messages.go
 @@ -89,6 +89,7 @@ type clientHelloMsg struct {
@@ -1587,7 +1587,7 @@ index aa0b7db7..ff4690ee 100644
  			// Ignore unknown extensions.
  			continue
 diff --git a/src/crypto/tls/handshake_server_tls13.go b/src/crypto/tls/handshake_server_tls13.go
-index b45d7cbc..cb5ad678 100644
+index b45d7cb..cb5ad67 100644
 --- a/src/crypto/tls/handshake_server_tls13.go
 +++ b/src/crypto/tls/handshake_server_tls13.go
 @@ -8,10 +8,8 @@ import (
@@ -1828,7 +1828,7 @@ index b45d7cbc..cb5ad678 100644
  
 diff --git a/src/crypto/tls/internal/tls13dec/appendix_test.go b/src/crypto/tls/internal/tls13dec/appendix_test.go
 new file mode 100644
-index 00000000..e84e7e70
+index 0000000..e84e7e7
 --- /dev/null
 +++ b/src/crypto/tls/internal/tls13dec/appendix_test.go
 @@ -0,0 +1,225 @@
@@ -2059,7 +2059,7 @@ index 00000000..e84e7e70
 +}
 diff --git a/src/crypto/tls/internal/tls13dec/dec.go b/src/crypto/tls/internal/tls13dec/dec.go
 new file mode 100644
-index 00000000..f215068a
+index 0000000..f215068
 --- /dev/null
 +++ b/src/crypto/tls/internal/tls13dec/dec.go
 @@ -0,0 +1,333 @@
@@ -2398,7 +2398,7 @@ index 00000000..f215068a
 +}
 diff --git a/src/crypto/tls/internal/tls13dec/derive_n_test.go b/src/crypto/tls/internal/tls13dec/derive_n_test.go
 new file mode 100644
-index 00000000..faca398a
+index 0000000..faca398
 --- /dev/null
 +++ b/src/crypto/tls/internal/tls13dec/derive_n_test.go
 @@ -0,0 +1,56 @@
@@ -2460,7 +2460,7 @@ index 00000000..faca398a
 +}
 diff --git a/src/crypto/tls/internal/tls13dec/duplex.go b/src/crypto/tls/internal/tls13dec/duplex.go
 new file mode 100644
-index 00000000..4b4dd99a
+index 0000000..12264a2
 --- /dev/null
 +++ b/src/crypto/tls/internal/tls13dec/duplex.go
 @@ -0,0 +1,215 @@
@@ -2471,7 +2471,7 @@ index 00000000..4b4dd99a
 +package tls13dec
 +
 +import (
-+	"encoding/binary"
++	"internal/byteorder"
 +	"math/bits"
 +)
 +
@@ -2547,7 +2547,7 @@ index 00000000..4b4dd99a
 +	}
 +	encoded := trailer + byte(1<<(bits.Len8(trailer)-1))*(1+p)
 +	for i := 0; i < duplexRate/8; i++ {
-+		state[i] = binary.LittleEndian.Uint64(outer[i*8:])
++		state[i] = byteorder.LEUint64(outer[i*8:])
 +	}
 +	clear(outer[:])
 +	state[16] ^= uint64(encoded) | uint64(0x80)<<56
@@ -2557,7 +2557,7 @@ index 00000000..4b4dd99a
 +func duplexBytes(state *[25]uint64) [duplexRate]byte {
 +	var out [duplexRate]byte
 +	for i := 0; i < duplexRate/8; i++ {
-+		binary.LittleEndian.PutUint64(out[i*8:], state[i])
++		byteorder.LEPutUint64(out[i*8:], state[i])
 +	}
 +	return out
 +}
@@ -2577,7 +2577,7 @@ index 00000000..4b4dd99a
 +	for n := uint64(1); offset < length; n++ {
 +		clone := d.state
 +		var counter [duplexRate]byte
-+		binary.LittleEndian.PutUint64(counter[:], n)
++		byteorder.LEPutUint64(counter[:], n)
 +		d.overwrite(&clone, counter[:], 2)
 +		block := duplexBytes(&clone)
 +		offset += copy(out[offset:], block[:])
@@ -2681,7 +2681,7 @@ index 00000000..4b4dd99a
 +}
 diff --git a/src/crypto/tls/internal/tls13dec/duplex_test.go b/src/crypto/tls/internal/tls13dec/duplex_test.go
 new file mode 100644
-index 00000000..82211386
+index 0000000..8221138
 --- /dev/null
 +++ b/src/crypto/tls/internal/tls13dec/duplex_test.go
 @@ -0,0 +1,329 @@
@@ -3016,7 +3016,7 @@ index 00000000..82211386
 +}
 diff --git a/src/crypto/tls/internal/tls13dec/engine_test.go b/src/crypto/tls/internal/tls13dec/engine_test.go
 new file mode 100644
-index 00000000..39e0450b
+index 0000000..39e0450
 --- /dev/null
 +++ b/src/crypto/tls/internal/tls13dec/engine_test.go
 @@ -0,0 +1,44 @@
@@ -3066,7 +3066,7 @@ index 00000000..39e0450b
 +}
 diff --git a/src/crypto/tls/internal/tls13dec/erasure_test.go b/src/crypto/tls/internal/tls13dec/erasure_test.go
 new file mode 100644
-index 00000000..fe5ffc9a
+index 0000000..fe5ffc9
 --- /dev/null
 +++ b/src/crypto/tls/internal/tls13dec/erasure_test.go
 @@ -0,0 +1,74 @@
@@ -3146,7 +3146,7 @@ index 00000000..fe5ffc9a
 +}
 diff --git a/src/crypto/tls/internal/tls13dec/injectivity_test.go b/src/crypto/tls/internal/tls13dec/injectivity_test.go
 new file mode 100644
-index 00000000..79e5d073
+index 0000000..79e5d07
 --- /dev/null
 +++ b/src/crypto/tls/internal/tls13dec/injectivity_test.go
 @@ -0,0 +1,259 @@
@@ -3411,7 +3411,7 @@ index 00000000..79e5d073
 +}
 diff --git a/src/crypto/tls/internal/tls13dec/permcount_test.go b/src/crypto/tls/internal/tls13dec/permcount_test.go
 new file mode 100644
-index 00000000..1405cdd2
+index 0000000..1405cdd
 --- /dev/null
 +++ b/src/crypto/tls/internal/tls13dec/permcount_test.go
 @@ -0,0 +1,63 @@
@@ -3480,7 +3480,7 @@ index 00000000..1405cdd2
 +}
 diff --git a/src/crypto/tls/internal/tls13dec/permrecompute_test.go b/src/crypto/tls/internal/tls13dec/permrecompute_test.go
 new file mode 100644
-index 00000000..b715f9fa
+index 0000000..b715f9f
 --- /dev/null
 +++ b/src/crypto/tls/internal/tls13dec/permrecompute_test.go
 @@ -0,0 +1,66 @@
@@ -3552,7 +3552,7 @@ index 00000000..b715f9fa
 +}
 diff --git a/src/crypto/tls/internal/tls13dec/review_test.go b/src/crypto/tls/internal/tls13dec/review_test.go
 new file mode 100644
-index 00000000..78d4bd00
+index 0000000..78d4bd0
 --- /dev/null
 +++ b/src/crypto/tls/internal/tls13dec/review_test.go
 @@ -0,0 +1,130 @@
@@ -3688,7 +3688,7 @@ index 00000000..78d4bd00
 +}
 diff --git a/src/crypto/tls/internal/tls13dec/schedule.go b/src/crypto/tls/internal/tls13dec/schedule.go
 new file mode 100644
-index 00000000..3a9dfb72
+index 0000000..3a9dfb7
 --- /dev/null
 +++ b/src/crypto/tls/internal/tls13dec/schedule.go
 @@ -0,0 +1,288 @@
@@ -3982,7 +3982,7 @@ index 00000000..3a9dfb72
 +}
 diff --git a/src/crypto/tls/internal/tls13dec/schedule_test.go b/src/crypto/tls/internal/tls13dec/schedule_test.go
 new file mode 100644
-index 00000000..fbf04b42
+index 0000000..fbf04b4
 --- /dev/null
 +++ b/src/crypto/tls/internal/tls13dec/schedule_test.go
 @@ -0,0 +1,292 @@
@@ -4280,7 +4280,7 @@ index 00000000..fbf04b42
 +}
 diff --git a/src/crypto/tls/internal/tls13dec/testdata/appendix-current.json b/src/crypto/tls/internal/tls13dec/testdata/appendix-current.json
 new file mode 100644
-index 00000000..fc416134
+index 0000000..fc41613
 --- /dev/null
 +++ b/src/crypto/tls/internal/tls13dec/testdata/appendix-current.json
 @@ -0,0 +1,247 @@
@@ -4533,7 +4533,7 @@ index 00000000..fc416134
 +}
 diff --git a/src/crypto/tls/internal/tls13dec/turboshake.go b/src/crypto/tls/internal/tls13dec/turboshake.go
 new file mode 100644
-index 00000000..7a615caa
+index 0000000..7a615ca
 --- /dev/null
 +++ b/src/crypto/tls/internal/tls13dec/turboshake.go
 @@ -0,0 +1,125 @@
@@ -4664,7 +4664,7 @@ index 00000000..7a615caa
 +}
 diff --git a/src/crypto/tls/internal/tls13dec/turboshake_test.go b/src/crypto/tls/internal/tls13dec/turboshake_test.go
 new file mode 100644
-index 00000000..aa380064
+index 0000000..aa38006
 --- /dev/null
 +++ b/src/crypto/tls/internal/tls13dec/turboshake_test.go
 @@ -0,0 +1,156 @@
@@ -4826,7 +4826,7 @@ index 00000000..aa380064
 +}
 diff --git a/src/crypto/tls/internal/tls13dec/vectors_test.go b/src/crypto/tls/internal/tls13dec/vectors_test.go
 new file mode 100644
-index 00000000..18230e09
+index 0000000..18230e0
 --- /dev/null
 +++ b/src/crypto/tls/internal/tls13dec/vectors_test.go
 @@ -0,0 +1,85 @@
@@ -4916,7 +4916,7 @@ index 00000000..18230e09
 +	}
 +}
 diff --git a/src/crypto/tls/key_schedule.go b/src/crypto/tls/key_schedule.go
-index 97f4993a..1d09ba62 100644
+index 97f4993..1d09ba6 100644
 --- a/src/crypto/tls/key_schedule.go
 +++ b/src/crypto/tls/key_schedule.go
 @@ -65,12 +65,14 @@ type keyExchange interface {
@@ -5038,7 +5038,7 @@ index 97f4993a..1d09ba62 100644
  }
 diff --git a/src/crypto/tls/key_schedule_kdf.go b/src/crypto/tls/key_schedule_kdf.go
 new file mode 100644
-index 00000000..f969e89e
+index 0000000..f969e89
 --- /dev/null
 +++ b/src/crypto/tls/key_schedule_kdf.go
 @@ -0,0 +1,406 @@
@@ -5450,7 +5450,7 @@ index 00000000..f969e89e
 +}
 diff --git a/src/crypto/tls/key_schedule_kdf_test.go b/src/crypto/tls/key_schedule_kdf_test.go
 new file mode 100644
-index 00000000..2d9cc4d6
+index 0000000..2d9cc4d
 --- /dev/null
 +++ b/src/crypto/tls/key_schedule_kdf_test.go
 @@ -0,0 +1,338 @@
@@ -5794,7 +5794,7 @@ index 00000000..2d9cc4d6
 +}
 diff --git a/src/crypto/tls/schedule_erasure_test.go b/src/crypto/tls/schedule_erasure_test.go
 new file mode 100644
-index 00000000..763906ae
+index 0000000..763906a
 --- /dev/null
 +++ b/src/crypto/tls/schedule_erasure_test.go
 @@ -0,0 +1,235 @@
@@ -6035,7 +6035,7 @@ index 00000000..763906ae
 +}
 diff --git a/src/crypto/tls/schedule_owner_test.go b/src/crypto/tls/schedule_owner_test.go
 new file mode 100644
-index 00000000..d449de83
+index 0000000..d449de8
 --- /dev/null
 +++ b/src/crypto/tls/schedule_owner_test.go
 @@ -0,0 +1,155 @@
@@ -6196,7 +6196,7 @@ index 00000000..d449de83
 +}
 diff --git a/src/crypto/tls/schedule_profile.go b/src/crypto/tls/schedule_profile.go
 new file mode 100644
-index 00000000..c49096d7
+index 0000000..c49096d
 --- /dev/null
 +++ b/src/crypto/tls/schedule_profile.go
 @@ -0,0 +1,75 @@
@@ -6277,7 +6277,7 @@ index 00000000..c49096d7
 +}
 diff --git a/src/crypto/tls/schedule_profile_test.go b/src/crypto/tls/schedule_profile_test.go
 new file mode 100644
-index 00000000..d8e83a85
+index 0000000..d8e83a8
 --- /dev/null
 +++ b/src/crypto/tls/schedule_profile_test.go
 @@ -0,0 +1,137 @@
@@ -6419,7 +6419,7 @@ index 00000000..d8e83a85
 +	}
 +}
 diff --git a/src/crypto/tls/ticket.go b/src/crypto/tls/ticket.go
-index 11f7efde..2eefaffc 100644
+index 11f7efd..2eefaff 100644
 --- a/src/crypto/tls/ticket.go
 +++ b/src/crypto/tls/ticket.go
 @@ -21,7 +21,7 @@ import (
@@ -6510,7 +6510,7 @@ index 11f7efde..2eefaffc 100644
  		alpnProtocol:     c.clientProtocol,
  		peerCertificates: c.peerCertificates,
 diff --git a/src/crypto/tls/tls_test.go b/src/crypto/tls/tls_test.go
-index 86322390..971d0644 100644
+index 8632239..971d064 100644
 --- a/src/crypto/tls/tls_test.go
 +++ b/src/crypto/tls/tls_test.go
 @@ -971,7 +971,7 @@ func TestCloneNonFuncFields(t *testing.T) {
@@ -6532,7 +6532,7 @@ index 86322390..971d0644 100644
  	if !reflect.DeepEqual(&c1, c2) {
 diff --git a/src/crypto/tls/xof_interop_test.go b/src/crypto/tls/xof_interop_test.go
 new file mode 100644
-index 00000000..3ae35cc8
+index 0000000..3ae35cc
 --- /dev/null
 +++ b/src/crypto/tls/xof_interop_test.go
 @@ -0,0 +1,354 @@
@@ -6891,20 +6891,19 @@ index 00000000..3ae35cc8
 +	return Certificate{Certificate: [][]byte{der}, PrivateKey: key}
 +}
 diff --git a/src/go/build/deps_test.go b/src/go/build/deps_test.go
-index f4b7e9da..5dbae554 100644
+index f4b7e9d..ed9218f 100644
 --- a/src/go/build/deps_test.go
 +++ b/src/go/build/deps_test.go
-@@ -597,6 +597,9 @@ var depsRules = `
+@@ -597,6 +597,8 @@ var depsRules = `
  
  	crypto/fips140, sync/atomic < crypto/tls/internal/fips140tls;
  
 +	crypto/sha3, hash < crypto/tls/internal/tls13dec;
 +
-+
  	crypto/internal/boring/sig, crypto/tls/internal/fips140tls < crypto/tls/fipsonly;
  
  	CRYPTO, golang.org/x/sys/cpu, encoding/binary, reflect
-@@ -610,7 +613,8 @@ var depsRules = `
+@@ -610,7 +612,8 @@ var depsRules = `
  	< crypto/hpke;
  
  	CRYPTO-MATH, NET, container/list, encoding/hex, encoding/pem, crypto/hpke,
