@@ -376,6 +376,10 @@ Nk, Nn:
 : The AEAD key and nonce lengths of the selected cipher suite, in
   octets.
 
+SecretLen:
+: The length of stage, traffic, binder, Finished, and exporter secrets:
+  64 octets in both profiles of this document.
+
 FLen:
 : The length of the verify_data of a Finished message, including an
   Exported Authenticator's, and of a PSK binder: 64 octets in both
@@ -920,9 +924,10 @@ offset 56.
 It does not hold after a value whose length is not a multiple of 8.  A
 P-521 shared secret is 66 octets, so the transcript checkpoint after it
 starts at offset 162, and an external PSK has arbitrary length, so the
-context of its import derivation may be unaligned.  In both exporter Finals ({{exporters-generic}}), the context starts at
-offset 88 (8 octets for frame(schedule_label), 72 for the tagged seed,
-and 8 for frame("ctx_") and its length).
+context of its import derivation may be unaligned.  In both exporter
+Finals ({{exporters-generic}}), the context starts at offset 88 (8
+octets for frame(schedule_label), 72 for the tagged seed, and 8 for
+frame("ctx_") and its length).
 
 Every derivation label is 3 octets, and every one is registered in the
 TLS XOF Key Schedule Labels registry ({{iana-labels}}), which keeps
@@ -1238,22 +1243,9 @@ MAC(key, message, L) = Final(Init(key), "mac", message, L)
 ~~~~
 
 In both profiles of this document, every MAC takes a 64-octet key and a
-64-octet transcript hash.  In the XOF instantiation
-({{xof-instantiation}}), its 167-octet input to DF places both key and
-message on 8-octet boundaries ({{labels}}), with "dtls13" replacing
-"tls13 " on DTLS 1.3 connections ({{dtls}}):
-
-~~~~
-offset
-     0  0x0006 || "tls13 "    frame(schedule_label), from Init
-     8  0x0004 || "seed"      frame("seed")
-    14  0x0040 || key         frame(key), at offset 16
-    80  0x0004 || "ctx_"      frame("ctx_")
-    86  0x0040 || message     frame(message), at offset 88
-   152  0x0003 || "mac"       frame("mac"), the label
-   157  0x0004 || "out_"      frame("out_")
-   163  0x0002 || uint16(L)   frame(uint16(L))
-~~~~
+64-octet transcript hash; {{xof-instantiation}} shows the resulting
+167-octet XOF input layout, which places both on 8-octet boundaries
+({{labels}}).
 
 No other derivation of this document uses the label "mac", so a MAC
 input is never the input of another derivation ({{domain-separation}}).
@@ -1584,6 +1576,23 @@ before squeezing corresponds to incremental input to separate
 invocations, as {{Section 2.1 of RFC9861}} notes, matching how TLS
 stacks already checkpoint SHA-2 transcript hashes).  {{comparison}}
 gives the costs of this instantiation.
+
+For a 64-octet key and a 64-octet transcript hash, {{mac-op}}'s MAC
+takes this 167-octet input to DF, placing both key and message on
+8-octet boundaries ({{labels}}), with "dtls13" replacing "tls13 " on
+DTLS 1.3 connections ({{dtls}}):
+
+~~~~
+offset
+     0  0x0006 || "tls13 "    frame(schedule_label), from Init
+     8  0x0004 || "seed"      frame("seed")
+    14  0x0040 || key         frame(key), at offset 16
+    80  0x0004 || "ctx_"      frame("ctx_")
+    86  0x0040 || message     frame(message), at offset 88
+   152  0x0003 || "mac"       frame("mac"), the label
+   157  0x0004 || "out_"      frame("out_")
+   163  0x0002 || uint16(L)   frame(uint16(L))
+~~~~
 
 ## The TLS13_TURBOSHAKE256 Profile {#turboshake-profile}
 
