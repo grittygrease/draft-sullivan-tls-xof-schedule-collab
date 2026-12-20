@@ -1735,13 +1735,21 @@ is required.
 
 TLS 1.3 permits external PSKs {{RFC9846}}, and {{RFC9258}} imports an
 external PSK into a target KDF, producing a PSK bound to its target.
-This document updates the importer computation in {{Section 5.1 of
-RFC9258}} for the KDFs defined here.  It replaces HKDF-Extract and
-HKDF-Expand-Label using the EPSK-associated hash, or its SHA-256
-default, with the target KDF's "ipk" derivation and TranscriptHash
-({{import-derivation}}).  {{RFC9258}} uses the target KDF only for
-output length and identity separation.  This document also uses it to
-select the importer computation, avoiding a SHA-2 dependency.
+{{RFC9258}} anticipates that specifications changing how the KDF is
+negotiated must specify how target KDFs are determined for import.
+Under this document, the target_kdf of an ImportedIdentity is the TLS
+KDF Identifier the importing client will negotiate in schedule_profile
+({{cipher-suites}}), or HKDF_SHA256 or HKDF_SHA384 as determined by the
+target cipher suite's hash when no KDF is negotiated, exactly as before
+this document.
+
+For the KDFs defined here, this document also updates {{Section 5.1 of
+RFC9258}} by replacing HKDF-Extract and HKDF-Expand-Label under the
+EPSK-associated hash (or its SHA-256 default) with the target KDF's
+"ipk" derivation and TranscriptHash ({{import-derivation}}).
+{{RFC9258}} otherwise uses the target KDF only for output length and
+identity separation; using it to select the importer computation avoids
+a SHA-2 dependency.
 
 A provisioning importer taught only the new TLS KDF Identifier and
 output length still applies the EPSK-associated-hash rule of
@@ -2037,9 +2045,9 @@ TLS 1.3 ({{cipher-suites}}).
 IANA is requested to register one entry in the TLS ExtensionType Values
 registry per the procedures of {{RFC9847}}.
 
-| Value | Extension Name | TLS 1.3 | DTLS-Only | Recommended | Reference |
-|---|---|---|---|---|---|
-| TBD | schedule_profile | CH, SH, HRR | N | N | This document |
+| Value | Extension Name | TLS 1.3 | DTLS-Only | Recommended | Reference | Comment |
+|---|---|---|---|---|---|---|
+| TBD | schedule_profile | CH, SH, HRR | N | N | This document | |
 {: #iana-ext-table title="Requested TLS ExtensionType Registration"}
 
 It is permitted in the ClientHello, the ServerHello, and the
@@ -2055,19 +2063,20 @@ KDF identifiers need no new registry:  that registry already names a key
 schedule independently of a cipher suite, which is what this document
 negotiates.
 
-| Value | Description | Reference |
-|---|---|---|
-| TBD | TLS13_TURBOSHAKE256 | This document |
-| TBD | TLS13_SHAKE256 | This document |
+| Value | KDF Description | Reference | Comment |
+|---|---|---|---|
+| TBD | TLS13_TURBOSHAKE256 | This document | |
+| TBD | TLS13_SHAKE256 | This document | |
 {: #iana-profile-table title="Requested TLS KDF Identifier
 Registrations"}
 
-A KDF registered here defines every key-schedule computation it governs:
-its transcript hash, its secret and key derivations, its Finished and
-PSK binder MACs, and its Encrypted Client Hello acceptance computations
-({{schedule-profiles}}).  A registration that leaves any of those to the
-cipher suite has to say so:  a KDF silent on a computation is
-under-specified, not inheriting.
+Any KDF intended for schedule_profile negotiation MUST specify every
+component required by {{schedule-profiles}}.  A specification that
+delegates any computation to the cipher suite MUST state that delegation
+explicitly; silence does not imply inheritance.  The existing
+{{RFC9258}} entries Reserved (0x0000), HKDF_SHA256 (0x0001), and
+HKDF_SHA384 (0x0002) remain non-negotiable via schedule_profile
+({{cipher-suites}}).
 
 ## TLS XOF Key Schedule Labels {#iana-labels}
 
@@ -2075,83 +2084,59 @@ IANA is requested to create a registry named "TLS XOF Key Schedule
 Labels" in the "Transport Layer Security (TLS) Parameters" registry
 group.  Each entry names one output of Derive or Final, or one
 descriptor of DeriveN, FinalN, or a Ratchet ({{dec-interface}}).  A
-DeriveN or FinalN call has no registered label of its own.  Its outputs
-each carry their registered label.  A label is exactly 3 octets of ASCII
-({{labels}}), and no two entries have the same label.  The 4-octet tags
-and schedule_label of this document are not labels and are not
-registered.  In particular, "outs" is a fixed terminal marker, not a
-registry entry.
+DeriveN or FinalN call has no registered label of its own; its outputs
+each carry their registered label.  A label is exactly 3 printable ASCII
+octets in the range 0x21 to 0x7E ({{labels}}), and no two entries share
+a label.  The 4-octet tags and schedule_label of this document are not
+labels and are not registered; in particular, "outs" is a fixed terminal
+marker, not a registry entry.
 
 The registration policy is Specification Required ({{RFC8126}}).  The
-designated expert approves a request only if the label is exactly 3
-ASCII octets, no entry already has it, and the specification states the
-secret the label derives from, the encoding of its context, the output
-length, and what the output is used for, and rejects any other request.
-A registration specifies one output.  The initial "key" registration
-specifies key_block for both Final and FinalN.  A registered label is
-never reused or redefined.  Each registration names its change
-controller, a person or organization.  The change controller of the
-initial entries is the IETF.
+designated expert approves a request only if the label is 3 printable
+ASCII octets (0x21-0x7E) and no entry already has it.  The specification
+MUST state the base secret, context encoding, output length, and output
+use; protocols outside this document use single-output Final
+({{dec-interface}}, {{companion-mechanisms}}).  The designated expert
+rejects any request not meeting these rules.  Each new registration
+specifies one output role, and a registered label is never reused or
+redefined.  Among the initial entries of this document, "key", "fin",
+and "mac" each serve multiple fixed derivations separated by base secret
+or call shape ({{labels}}, {{derived-outputs}}).  The initial entry
+"drv" is reserved exclusively for XOF-instantiation internal ratchet
+residues and MUST be rejected as a caller label ({{dec-interface}}).
+Each registration names its change controller, a person or organization;
+the change controller of the initial entries is the IETF.
 
 Each entry has a Label, a Use, a Change Controller, and a Reference.
-The initial contents are the labels of {{labels}}, all with the IETF as
-change controller:
+The initial contents are the labels of {{labels}}:
 
-| Label | Use | Reference |
-|---|---|---|
-| "cet" | c_e_traffic | This document |
-| "ees" | early_exporter_secret | This document |
-| "ebk" | binder_key, non-imported external PSK | This document |
-| "ibk" | binder_key, imported PSK | This document |
-| "rbk" | binder_key, resumption PSK | This document |
-| "drv" | a ratchet residue | This document |
-| "cht" | c_hs_traffic | This document |
-| "sht" | s_hs_traffic | This document |
-| "cat" | c_ap_traffic | This document |
-| "sat" | s_ap_traffic | This document |
-| "exs" | exporter_secret | This document |
-| "rss" | resumption_secret | This document |
-| "fin" | finished_key | This document |
-| "mac" | every MAC tag | This document |
-| "key" | key_block | This document |
-| "upd" | the next traffic secret | This document |
-| "rsp" | resumption_psk | This document |
-| "ipk" | ipsk | This document |
-| "exl" | an exporter label secret | This document |
-| "exp" | an exporter output | This document |
-| "eca" | accept_confirmation | This document |
-| "hca" | hrr_accept_confirmation | This document |
-| "snk" | sn_key, DTLS 1.3 | This document |
+| Label | Use | Change Controller | Reference |
+|---|---|---|---|
+| "cet" | c_e_traffic | IETF | This document |
+| "ees" | early_exporter_secret | IETF | This document |
+| "ebk" | binder_key, non-imported external PSK | IETF | This document |
+| "ibk" | binder_key, imported PSK | IETF | This document |
+| "rbk" | binder_key, resumption PSK | IETF | This document |
+| "drv" | ratchet residue (XOF-internal, reserved) | IETF | This document |
+| "cht" | c_hs_traffic | IETF | This document |
+| "sht" | s_hs_traffic | IETF | This document |
+| "cat" | c_ap_traffic | IETF | This document |
+| "sat" | s_ap_traffic | IETF | This document |
+| "exs" | exporter_secret | IETF | This document |
+| "rss" | resumption_secret | IETF | This document |
+| "fin" | finished_key | IETF | This document |
+| "mac" | every MAC tag | IETF | This document |
+| "key" | key_block | IETF | This document |
+| "upd" | the next traffic secret | IETF | This document |
+| "rsp" | resumption_psk | IETF | This document |
+| "ipk" | ipsk | IETF | This document |
+| "exl" | an exporter label secret | IETF | This document |
+| "exp" | an exporter output | IETF | This document |
+| "eca" | accept_confirmation | IETF | This document |
+| "hca" | hrr_accept_confirmation | IETF | This document |
+| "snk" | sn_key, DTLS 1.3 | IETF | This document |
 {: #iana-labels-table title="Initial Contents of the TLS XOF Key
 Schedule Labels Registry"}
-
-## Update to RFC 9258
-
-{{RFC9258}} anticipates this document:  "Future specifications that
-change the way the KDF is negotiated will need to update this
-specification to make clear how target KDFs are determined for the
-import process."  This document changes how the KDF is negotiated, and
-determines target KDFs as follows.
-
-The target_kdf of an ImportedIdentity is the TLS KDF Identifier the
-importing client will negotiate in the schedule_profile extension
-({{cipher-suites}}).  For a connection that negotiates no KDF, the
-target_kdf is HKDF_SHA256 or HKDF_SHA384 as the target cipher suite's
-hash determines, exactly as before this document.  For the KDFs defined
-here, {{psk-importer}} also replaces the importer computation and
-EPSK-associated-hash rule of {{Section 5.1 of RFC9258}}.
-
-The schedule_profile extension carries the negotiated TLS KDF Identifier
-value on the wire, and the transcript hash covers it
-({{cipher-suites}}), so no final message-level trace for a KDF of this
-document can exist before its value is assigned.  Schedule-level vectors
-do not wait on that assignment, since no derivation of {{key-schedule}}
-absorbs a code point:  a transcript checkpoint enters as an argument,
-and one stated as a literal value pins the output with no code point
-anywhere in the input.  The exceptions are ipsk ({{import-derivation}}),
-whose context is TranscriptHash of an ImportedIdentity that carries
-target_kdf, and values derived from ipsk, including the imported-PSK
-binder.  {{test-vectors}} carries no message-level trace yet.
 
 # Security Considerations {#security-considerations}
 
@@ -2879,15 +2864,18 @@ ASCII string "CertificateRequest" stands in.  Its Certificate is the
 serialized message 0x0b00000400000000, which has an empty
 certificate_request_context and no CertificateEntries.
 
-The ImportedIdentity target_kdf carries a placeholder TLS KDF
-Identifier, 0x0100 for TLS13_TURBOSHAKE256 and 0x0101 for
-TLS13_SHAKE256.  These are a convention of this appendix and not a
-request:  {{iana-considerations}} asks for two registrations without
-naming values, and the registry assigns that range under Specification
-Required, so other values may be assigned.  If they are, the
-ImportedIdentity, ipsk, and all imported-PSK variant vectors must be
-regenerated, including the binder and its handshake descendants.  Every
-other value here is independent of the assignment, because no other
+Because the schedule_profile extension carries the negotiated TLS KDF
+Identifier on the wire and enters the transcript hash
+({{cipher-suites}}), no final message-level trace can be published
+before IANA assigns those values; this appendix therefore carries
+schedule-level vectors over literal transcript checkpoints only.  The
+ImportedIdentity target_kdf uses placeholder identifiers, 0x0100 for
+TLS13_TURBOSHAKE256 and 0x0101 for TLS13_SHAKE256, as a convention of
+this appendix rather than an allocation request
+({{iana-considerations}}).  If IANA assigns other values,
+ImportedIdentity, ipsk, and the imported-PSK variant vectors (including
+its binder and handshake descendants) must be regenerated; every other
+vector here is independent of the assigned values because no other
 derivation absorbs a code point.
 
 The key_block and app_traffic_secret_1 values are derived from
