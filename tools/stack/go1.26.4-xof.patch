@@ -799,10 +799,10 @@ index 0000000..f8b0234
 +}
 diff --git a/src/crypto/tls/dec_handshake_test.go b/src/crypto/tls/dec_handshake_test.go
 new file mode 100644
-index 0000000..cdd8033
+index 0000000..baf9ef1
 --- /dev/null
 +++ b/src/crypto/tls/dec_handshake_test.go
-@@ -0,0 +1,141 @@
+@@ -0,0 +1,283 @@
 +// Copyright 2026 The Go Authors. All rights reserved.
 +// Use of this source code is governed by a BSD-style
 +// license that can be found in the LICENSE file.
@@ -810,10 +810,16 @@ index 0000000..cdd8033
 +package tls
 +
 +import (
++	"bytes"
 +	"crypto/ecdh"
 +	"crypto/rand"
++	"crypto/tls/internal/tls13dec"
++	"crypto/x509"
++	"errors"
 +	"fmt"
++	"io"
 +	"testing"
++	"time"
 +
 +	"golang.org/x/crypto/cryptobyte"
 +)
@@ -942,7 +948,143 @@ index 0000000..cdd8033
 +	list := cryptobyte.NewBuilder(nil)
 +	list.AddUint16LengthPrefixed(func(b *cryptobyte.Builder) { b.AddBytes(config) })
 +	client.EncryptedClientHelloConfigList = list.BytesOrPanic()
-+	server.EncryptedClientHelloKeys = []EncryptedClientHelloKey{{Config: config, PrivateKey: key.Bytes()}}
++	server.EncryptedClientHelloKeys = []EncryptedClientHelloKey{{Config: config, PrivateKey: key.Bytes(), SendAsRetry: true}}
++}
++
++func TestDecECHRejectionWithRequireScheduleProfile(t *testing.T) {
++	for _, hrr := range []bool{false, true} {
++		t.Run(fmt.Sprintf("HRR=%v", hrr), func(t *testing.T) {
++			client, server := testConfig.Clone(), testConfig.Clone()
++			client.MinVersion, client.MaxVersion = VersionTLS13, VersionTLS13
++			server.MinVersion, server.MaxVersion = VersionTLS13, VersionTLS13
++			client.Rand, server.Rand = rand.Reader, rand.Reader
++			client.Time, server.Time = testTime, testTime
++			client.ServerName = "secret.example"
++			client.EncryptedClientHelloRejectionVerify = func(ConnectionState) error { return nil }
++			// Offer an unrecognized KDF ID with requireScheduleProfile=true so the
++			// server omits schedule_profile on ClientHelloOuter (HKDF fallback).
++			// ECH rejection must exempt ClientHelloOuter from requireScheduleProfile
++			// and surface *ECHRejectionError with RetryConfigList instead of handshake_failure.
++			client.scheduleProfiles = []uint16{0xfe01}
++			client.requireScheduleProfile = true
++			client.CurvePreferences = []CurveID{X25519, CurveP256}
++			server.CurvePreferences = []CurveID{X25519}
++			if hrr {
++				server.CurvePreferences = []CurveID{CurveP256}
++			}
++
++			// Give client a stale ECH config and server a different retryable ECH key.
++			staleClientCfg := testConfig.Clone()
++			decECHConfig(t, staleClientCfg, testConfig.Clone())
++			client.EncryptedClientHelloConfigList = staleClientCfg.EncryptedClientHelloConfigList
++			decECHConfig(t, testConfig.Clone(), server)
++
++			c, s := localPipe(t)
++			deadline := time.Now().Add(5 * time.Second)
++			c.SetDeadline(deadline)
++			s.SetDeadline(deadline)
++			srvDone := make(chan struct{})
++			go func() {
++				Server(s, server).Handshake()
++				s.Close()
++				close(srvDone)
++			}()
++			cli := Client(c, client)
++			err := cli.Handshake()
++			c.Close()
++			<-srvDone
++			var echErr *ECHRejectionError
++			if !errors.As(err, &echErr) {
++				t.Fatalf("ECH rejection with requireScheduleProfile: err=%v, want *ECHRejectionError", err)
++			}
++			if len(echErr.RetryConfigList) == 0 {
++				t.Fatal("ECHRejectionError did not include RetryConfigList")
++			}
++		})
++	}
++}
++
++func TestDecClientAuth(t *testing.T) {
++	for _, tc := range []struct {
++		name string
++		id   uint16
++		prof *tls13dec.Profile
++	}{
++		{"TurboSHAKE256", scheduleTLS13TurboSHAKE256, tls13dec.TurboSHAKE256},
++		{"SHAKE256", scheduleTLS13SHAKE256, tls13dec.SHAKE256},
++		{"Duplex", scheduleTLS13Duplex, tls13dec.Duplex},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			client := testConfig.Clone()
++			client.MinVersion, client.MaxVersion = VersionTLS13, VersionTLS13
++			client.Time = testTime
++			client.scheduleProfiles = []uint16{tc.id}
++			client.Certificates = []Certificate{{
++				Certificate: [][]byte{testRSA2048Certificate},
++				PrivateKey:  testRSA2048PrivateKey,
++			}}
++
++			issuer, err := x509.ParseCertificate(testRSA2048CertificateIssuer)
++			if err != nil {
++				t.Fatal(err)
++			}
++			clientCAs := x509.NewCertPool()
++			clientCAs.AddCert(issuer)
++
++			server := testConfig.Clone()
++			server.MinVersion, server.MaxVersion = VersionTLS13, VersionTLS13
++			server.Time = testTime
++			server.ClientAuth = RequireAndVerifyClientCert
++			server.ClientCAs = clientCAs
++
++			c, s := localPipe(t)
++			deadline := time.Now().Add(5 * time.Second)
++			c.SetDeadline(deadline)
++			s.SetDeadline(deadline)
++			const msg = "client auth dec data"
++			srvErr := make(chan error, 1)
++			srv := Server(s, server)
++			go func() {
++				if err := srv.Handshake(); err != nil {
++					srvErr <- err
++					s.Close()
++					return
++				}
++				ss := srv.ConnectionState()
++				if srv.kdf != tc.prof {
++					srvErr <- fmt.Errorf("server kdf = %v, want %v", srv.kdf, tc.prof)
++					s.Close()
++					return
++				}
++				if len(ss.PeerCertificates) == 0 || len(ss.VerifiedChains) == 0 {
++					srvErr <- errors.New("server did not verify client certificate")
++					s.Close()
++					return
++				}
++				_, err := io.WriteString(srv, msg)
++				srv.Close()
++				srvErr <- err
++			}()
++			cli := Client(c, client)
++			if err := cli.Handshake(); err != nil {
++				t.Fatalf("client handshake: %v", err)
++			}
++			if cli.kdf != tc.prof {
++				t.Fatalf("client kdf = %v, want %v", cli.kdf, tc.prof)
++			}
++			got, err := io.ReadAll(cli)
++			cli.Close()
++			if err != nil {
++				t.Fatalf("client read: %v", err)
++			}
++			if !bytes.Equal(got, []byte(msg)) {
++				t.Fatalf("client read %q, want %q", got, msg)
++			}
++			if err := <-srvErr; err != nil {
++				t.Fatal(err)
++			}
++		})
++	}
 +}
 diff --git a/src/crypto/tls/dec_negotiation_test.go b/src/crypto/tls/dec_negotiation_test.go
 new file mode 100644
@@ -1078,8 +1220,40 @@ index 0000000..d24579f
 +		t.Fatal(err)
 +	}
 +}
+diff --git a/src/crypto/tls/ech.go b/src/crypto/tls/ech.go
+index adeff9e..1128868 100644
+--- a/src/crypto/tls/ech.go
++++ b/src/crypto/tls/ech.go
+@@ -9,6 +9,7 @@ import (
+ 	"crypto/hpke"
+ 	"errors"
+ 	"fmt"
++	"slices"
+ 	"strings"
+ 
+ 	"golang.org/x/crypto/cryptobyte"
+@@ -194,8 +195,8 @@ func pickECHConfig(list []echConfig) (*echConfig, hpke.PublicKey, hpke.KDF, hpke
+ 	return nil, nil, nil, nil
+ }
+ 
+-func encodeInnerClientHello(inner *clientHelloMsg, maxNameLength int) ([]byte, error) {
+-	h, err := inner.marshalMsg(true)
++func encodeInnerClientHello(inner *clientHelloMsg, maxNameLength int, compressScheduleProfile bool) ([]byte, error) {
++	h, err := inner.marshalMsg(true, compressScheduleProfile)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -417,7 +418,7 @@ func computeAndUpdateOuterECHExtension(outer, inner *clientHelloMsg, ech *echCli
+ 	if useKey {
+ 		encapKey = ech.encapsulatedKey
+ 	}
+-	encodedInner, err := encodeInnerClientHello(inner, int(ech.config.MaxNameLength))
++	encodedInner, err := encodeInnerClientHello(inner, int(ech.config.MaxNameLength), slices.Equal(outer.scheduleProfiles, inner.scheduleProfiles))
+ 	if err != nil {
+ 		return err
+ 	}
 diff --git a/src/crypto/tls/handshake_client.go b/src/crypto/tls/handshake_client.go
-index 7d4bd5b..d9a956c 100644
+index 7d4bd5b..e8e7404 100644
 --- a/src/crypto/tls/handshake_client.go
 +++ b/src/crypto/tls/handshake_client.go
 @@ -11,7 +11,6 @@ import (
@@ -1090,15 +1264,52 @@ index 7d4bd5b..d9a956c 100644
  	"crypto/rsa"
  	"crypto/subtle"
  	"crypto/tls/internal/fips140tls"
-@@ -80,6 +79,7 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, *keySharePrivateKeys, *echCli
+@@ -67,6 +66,36 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, *keySharePrivateKeys, *echCli
+ 	maxVersion := supportedVersions[0]
+ 	minVersion := supportedVersions[len(supportedVersions)-1]
+ 
++	var scheduleProfiles []uint16
++	if c.quic != nil {
++		if config.requireScheduleProfile {
++			return nil, nil, nil, errors.New("tls: schedule_profile is not supported with QUIC")
++		}
++	} else if fips140tls.Required() {
++		if config.requireScheduleProfile {
++			return nil, nil, nil, errors.New("tls: schedule_profile is not allowed in FIPS 140 mode")
++		}
++	} else if maxVersion < VersionTLS13 {
++		if config.requireScheduleProfile {
++			return nil, nil, nil, errors.New("tls: requireScheduleProfile requires TLS 1.3")
++		}
++	} else {
++		if config.requireScheduleProfile {
++			// A client requiring an alternative schedule must not offer
++			// versions prior to TLS 1.3.
++			supportedVersions = []uint16{VersionTLS13}
++			minVersion = VersionTLS13
++		}
++		if len(config.scheduleProfiles) > 0 {
++			for _, id := range config.scheduleProfiles {
++				if id <= 0x0002 {
++					return nil, nil, nil, fmt.Errorf("tls: schedule_profile must not include reserved or HKDF KDF identifier %#04x", id)
++				}
++			}
++			scheduleProfiles = config.scheduleProfiles
++		}
++	}
++
+ 	hello := &clientHelloMsg{
+ 		vers:                         maxVersion,
+ 		compressionMethods:           []uint8{compressionNone},
+@@ -80,6 +109,7 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, *keySharePrivateKeys, *echCli
  		secureRenegotiationSupported: true,
  		alpnProtocols:                config.NextProtos,
  		supportedVersions:            supportedVersions,
-+		scheduleProfiles:             config.scheduleProfiles,
++		scheduleProfiles:             scheduleProfiles,
  	}
  
  	// The version at the beginning of the ClientHello was capped at TLS 1.2
-@@ -219,6 +219,7 @@ type echClientContext struct {
+@@ -219,6 +249,7 @@ type echClientContext struct {
  }
  
  func (c *Conn) clientHandshake(ctx context.Context) (err error) {
@@ -1106,7 +1317,7 @@ index 7d4bd5b..d9a956c 100644
  	if c.config == nil {
  		c.config = defaultConfig()
  	}
-@@ -233,7 +234,7 @@ func (c *Conn) clientHandshake(ctx context.Context) (err error) {
+@@ -233,7 +264,7 @@ func (c *Conn) clientHandshake(ctx context.Context) (err error) {
  		return err
  	}
  
@@ -1115,7 +1326,7 @@ index 7d4bd5b..d9a956c 100644
  	if err != nil {
  		return err
  	}
-@@ -284,7 +285,7 @@ func (c *Conn) clientHandshake(ctx context.Context) (err error) {
+@@ -284,7 +315,7 @@ func (c *Conn) clientHandshake(ctx context.Context) (err error) {
  
  	if hello.earlyData {
  		suite := cipherSuiteTLS13ByID(session.cipherSuite)
@@ -1124,7 +1335,7 @@ index 7d4bd5b..d9a956c 100644
  		transcriptHello := hello
  		if ech != nil {
  			transcriptHello = ech.innerHello
-@@ -292,7 +293,7 @@ func (c *Conn) clientHandshake(ctx context.Context) (err error) {
+@@ -292,7 +323,7 @@ func (c *Conn) clientHandshake(ctx context.Context) (err error) {
  		if err := transcriptMsg(transcriptHello, transcript); err != nil {
  			return err
  		}
@@ -1133,7 +1344,7 @@ index 7d4bd5b..d9a956c 100644
  		c.quicSetWriteSecret(QUICEncryptionLevelEarly, suite.id, earlyTrafficSecret)
  	}
  
-@@ -333,7 +334,6 @@ func (c *Conn) clientHandshake(ctx context.Context) (err error) {
+@@ -333,12 +364,23 @@ func (c *Conn) clientHandshake(ctx context.Context) (err error) {
  			keyShareKeys: keyShareKeys,
  			session:      session,
  			earlySecret:  earlySecret,
@@ -1141,7 +1352,24 @@ index 7d4bd5b..d9a956c 100644
  			echContext:   ech,
  		}
  		return hs.handshake()
-@@ -350,9 +350,9 @@ func (c *Conn) clientHandshake(ctx context.Context) (err error) {
+ 	}
+ 
++	if serverHello.scheduleProfileSelected {
++		if len(hello.scheduleProfiles) == 0 {
++			c.sendAlert(alertUnsupportedExtension)
++			return errors.New("tls: unsolicited schedule profile")
++		}
++		c.sendAlert(alertIllegalParameter)
++		return errors.New("tls: server sent schedule profile in pre-TLS 1.3 ServerHello")
++	}
++	if c.config.requireScheduleProfile {
++		return c.sendAlert(alertHandshakeFailure)
++	}
++
+ 	hs := &clientHandshakeState{
+ 		c:           c,
+ 		ctx:         ctx,
+@@ -350,9 +392,9 @@ func (c *Conn) clientHandshake(ctx context.Context) (err error) {
  }
  
  func (c *Conn) loadSession(hello *clientHelloMsg) (
@@ -1153,7 +1381,7 @@ index 7d4bd5b..d9a956c 100644
  	}
  
  	echInner := bytes.Equal(hello.encryptedClientHello, []byte{1})
-@@ -371,17 +371,17 @@ func (c *Conn) loadSession(hello *clientHelloMsg) (
+@@ -371,17 +413,17 @@ func (c *Conn) loadSession(hello *clientHelloMsg) (
  	// renegotiation is primarily used to allow a client to send a client
  	// certificate, which would be skipped if session resumption occurred.
  	if c.handshakes != 0 {
@@ -1174,7 +1402,7 @@ index 7d4bd5b..d9a956c 100644
  	}
  	session = cs.session
  
-@@ -394,23 +394,23 @@ func (c *Conn) loadSession(hello *clientHelloMsg) (
+@@ -394,23 +436,23 @@ func (c *Conn) loadSession(hello *clientHelloMsg) (
  		}
  	}
  	if !versOk {
@@ -1202,7 +1430,7 @@ index 7d4bd5b..d9a956c 100644
  		}
  		opts := x509.VerifyOptions{
  			CurrentTime: c.config.time(),
-@@ -420,7 +420,7 @@ func (c *Conn) loadSession(hello *clientHelloMsg) (
+@@ -420,7 +462,7 @@ func (c *Conn) loadSession(hello *clientHelloMsg) (
  		if !anyValidVerifiedChain(session.verifiedChains, opts) {
  			// No valid chains, delete the entry.
  			c.config.ClientSessionCache.Put(cacheKey, nil)
@@ -1211,7 +1439,7 @@ index 7d4bd5b..d9a956c 100644
  		}
  	}
  
-@@ -428,12 +428,12 @@ func (c *Conn) loadSession(hello *clientHelloMsg) (
+@@ -428,12 +470,12 @@ func (c *Conn) loadSession(hello *clientHelloMsg) (
  		// In TLS 1.2 the cipher suite must match the resumed session. Ensure we
  		// are still offering it.
  		if mutualCipherSuite(hello.cipherSuites, session.cipherSuite) == nil {
@@ -1226,7 +1454,7 @@ index 7d4bd5b..d9a956c 100644
  		}
  
  		hello.sessionTicket = session.ticket
-@@ -443,26 +443,31 @@ func (c *Conn) loadSession(hello *clientHelloMsg) (
+@@ -443,26 +485,31 @@ func (c *Conn) loadSession(hello *clientHelloMsg) (
  	// Check that the session ticket is not expired.
  	if c.config.time().After(time.Unix(int64(session.useBy), 0)) {
  		c.config.ClientSessionCache.Put(cacheKey, nil)
@@ -1262,7 +1490,7 @@ index 7d4bd5b..d9a956c 100644
  
  	if c.quic != nil {
  		if c.quic.enableSessionEvents {
-@@ -481,6 +486,8 @@ func (c *Conn) loadSession(hello *clientHelloMsg) (
+@@ -481,6 +528,8 @@ func (c *Conn) loadSession(hello *clientHelloMsg) (
  		}
  	}
  
@@ -1271,7 +1499,7 @@ index 7d4bd5b..d9a956c 100644
  	// Set the pre_shared_key extension. See RFC 8446, Section 4.2.11.1.
  	ticketAge := c.config.time().Sub(time.Unix(int64(session.createdAt), 0))
  	identity := pskIdentity{
-@@ -488,14 +495,12 @@ func (c *Conn) loadSession(hello *clientHelloMsg) (
+@@ -488,14 +537,12 @@ func (c *Conn) loadSession(hello *clientHelloMsg) (
  		obfuscatedTicketAge: uint32(ticketAge/time.Millisecond) + session.ageAdd,
  	}
  	hello.pskIdentities = []pskIdentity{identity}
@@ -1290,7 +1518,7 @@ index 7d4bd5b..d9a956c 100644
  	}
  
  	return
-@@ -1309,12 +1314,12 @@ func hostnameInSNI(name string) string {
+@@ -1309,12 +1356,12 @@ func hostnameInSNI(name string) string {
  	return name
  }
  
@@ -1306,7 +1534,7 @@ index 7d4bd5b..d9a956c 100644
  	return m.updateBinders(pskBinders)
  }
 diff --git a/src/crypto/tls/handshake_client_tls13.go b/src/crypto/tls/handshake_client_tls13.go
-index 6517776..0effcaf 100644
+index 6517776..bd95a80 100644
 --- a/src/crypto/tls/handshake_client_tls13.go
 +++ b/src/crypto/tls/handshake_client_tls13.go
 @@ -8,9 +8,7 @@ import (
@@ -1396,19 +1624,31 @@ index 6517776..0effcaf 100644
  	if err := transcriptMsg(hs.serverHello, hs.transcript); err != nil {
  		return err
  	}
-@@ -209,12 +211,48 @@ func (hs *clientHandshakeStateTLS13) checkServerHelloOrHRR() error {
+@@ -209,12 +211,61 @@ func (hs *clientHandshakeStateTLS13) checkServerHelloOrHRR() error {
  		c.sendAlert(alertIllegalParameter)
  		return errors.New("tls: server chose an unconfigured cipher suite")
  	}
 +	selectedProfile := hs.serverHello.scheduleProfile
-+	if hs.serverHello.scheduleProfileSelected && decProfileForKDF(selectedProfile) == nil {
-+		alert := alertIllegalParameter
++	if hs.serverHello.scheduleProfileSelected {
++		if c.quic != nil {
++			c.sendAlert(alertUnsupportedExtension)
++			return errors.New("tls: unsolicited schedule profile in QUIC handshake")
++		}
++		if decProfileForKDF(selectedProfile) == nil {
++			// Cannot compute ECH confirmation under an unsupported KDF, so
++			// it counts as ECH rejection and ClientHelloOuter (hs.hello) governs.
++			if len(hs.hello.scheduleProfiles) == 0 {
++				c.sendAlert(alertUnsupportedExtension)
++				return errors.New("tls: unsolicited schedule profile")
++			}
++			c.sendAlert(alertIllegalParameter)
++			return errors.New("tls: unsupported schedule profile")
++		}
 +		if len(hs.hello.scheduleProfiles) == 0 &&
 +			(hs.echContext == nil || len(hs.echContext.innerHello.scheduleProfiles) == 0) {
-+			alert = alertUnsupportedExtension
++			c.sendAlert(alertUnsupportedExtension)
++			return errors.New("tls: unsolicited schedule profile")
 +		}
-+		c.sendAlert(alert)
-+		return errors.New("tls: unsupported schedule profile")
 +	}
 +
 +	if hs.masterSecret != nil && selectedProfile != kdfForProfile(c.kdf) {
@@ -1426,7 +1666,8 @@ index 6517776..0effcaf 100644
 +func (hs *clientHandshakeStateTLS13) checkScheduleOffer(hello *clientHelloMsg) error {
 +	c := hs.c
 +	selectedProfile := hs.serverHello.scheduleProfile
-+	if c.config.requireScheduleProfile && !hs.serverHello.scheduleProfileSelected {
++	echRejected := hs.echContext != nil && (hs.echContext.echRejected || hello != hs.echContext.innerHello)
++	if c.config.requireScheduleProfile && !echRejected && !hs.serverHello.scheduleProfileSelected {
 +		return c.sendAlert(alertHandshakeFailure)
 +	}
 +	if hs.serverHello.scheduleProfileSelected {
@@ -1445,7 +1686,7 @@ index 6517776..0effcaf 100644
  // sendDummyChangeCipherSpec sends a ChangeCipherSpec record for compatibility
  // with middleboxes that didn't implement TLS correctly. See RFC 8446, Appendix D.4.
  func (hs *clientHandshakeStateTLS13) sendDummyChangeCipherSpec() error {
-@@ -233,6 +271,9 @@ func (hs *clientHandshakeStateTLS13) sendDummyChangeCipherSpec() error {
+@@ -233,6 +284,9 @@ func (hs *clientHandshakeStateTLS13) sendDummyChangeCipherSpec() error {
  // resends hs.hello, and reads the new ServerHello into hs.serverHello.
  func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
  	c := hs.c
@@ -1455,7 +1696,7 @@ index 6517776..0effcaf 100644
  
  	// The first ClientHello gets double-hashed into the transcript upon a
  	// HelloRetryRequest. (The idea is that the server might offload transcript
-@@ -264,13 +305,7 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
+@@ -264,13 +318,7 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
  			copy(hrrHello, hs.serverHello.original)
  			hrrHello = bytes.Replace(hrrHello, hs.serverHello.encryptedClientHello, make([]byte, 8), 1)
  			confTranscript.Write(hrrHello)
@@ -1470,7 +1711,7 @@ index 6517776..0effcaf 100644
  			if subtle.ConstantTimeCompare(acceptConfirmation, hs.serverHello.encryptedClientHello) == 1 {
  				hello = hs.echContext.innerHello
  				c.serverName = c.config.ServerName
-@@ -288,6 +323,10 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
+@@ -288,6 +336,10 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
  		return errors.New("tls: unexpected encrypted client hello extension in serverHello")
  	}
  
@@ -1481,7 +1722,7 @@ index 6517776..0effcaf 100644
  	// The only HelloRetryRequest extensions we support are key_share and
  	// cookie, and clients must abort the handshake if the HRR would not result
  	// in any change in the ClientHello.
-@@ -338,19 +377,19 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
+@@ -338,19 +390,19 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
  		if pskSuite == nil {
  			return c.sendAlert(alertInternalError)
  		}
@@ -1504,7 +1745,7 @@ index 6517776..0effcaf 100644
  				return err
  			}
  		} else {
-@@ -409,6 +448,7 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
+@@ -409,6 +461,7 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
  }
  
  func (hs *clientHandshakeStateTLS13) processServerHello() error {
@@ -1512,7 +1753,7 @@ index 6517776..0effcaf 100644
  	c := hs.c
  
  	if bytes.Equal(hs.serverHello.random, helloRetryRequestRandom) {
-@@ -453,12 +493,15 @@ func (hs *clientHandshakeStateTLS13) processServerHello() error {
+@@ -453,12 +506,15 @@ func (hs *clientHandshakeStateTLS13) processServerHello() error {
  	if pskSuite == nil {
  		return c.sendAlert(alertInternalError)
  	}
@@ -1529,7 +1770,7 @@ index 6517776..0effcaf 100644
  	c.didResume = true
  	c.peerCertificates = hs.session.peerCertificates
  	c.verifiedChains = hs.session.verifiedChains
-@@ -482,16 +525,11 @@ func (hs *clientHandshakeStateTLS13) establishHandshakeKeys() error {
+@@ -482,16 +538,11 @@ func (hs *clientHandshakeStateTLS13) establishHandshakeKeys() error {
  	}
  	c.curveID = hs.serverHello.serverShare.group
  
@@ -1549,7 +1790,7 @@ index 6517776..0effcaf 100644
  	if err := c.setReadTrafficSecret(hs.suite, QUICEncryptionLevelHandshake, serverSecret, false); err != nil {
  		return err
  	}
-@@ -514,8 +552,6 @@ func (hs *clientHandshakeStateTLS13) establishHandshakeKeys() error {
+@@ -514,8 +565,6 @@ func (hs *clientHandshakeStateTLS13) establishHandshakeKeys() error {
  		return err
  	}
  
@@ -1558,7 +1799,7 @@ index 6517776..0effcaf 100644
  	return nil
  }
  
-@@ -697,7 +733,7 @@ func (hs *clientHandshakeStateTLS13) readServerFinished() error {
+@@ -697,7 +746,7 @@ func (hs *clientHandshakeStateTLS13) readServerFinished() error {
  		return unexpectedMessageError(finished, msg)
  	}
  
@@ -1567,7 +1808,7 @@ index 6517776..0effcaf 100644
  	if !hmac.Equal(expectedMAC, finished.verifyData) {
  		c.sendAlert(alertDecryptError)
  		return errors.New("tls: invalid server finished hash")
-@@ -709,8 +745,8 @@ func (hs *clientHandshakeStateTLS13) readServerFinished() error {
+@@ -709,8 +758,8 @@ func (hs *clientHandshakeStateTLS13) readServerFinished() error {
  
  	// Derive secrets that take context through the server Finished.
  
@@ -1578,7 +1819,7 @@ index 6517776..0effcaf 100644
  	if err := c.setReadTrafficSecret(hs.suite, QUICEncryptionLevelApplication, serverSecret, false); err != nil {
  		return err
  	}
-@@ -726,7 +762,7 @@ func (hs *clientHandshakeStateTLS13) readServerFinished() error {
+@@ -726,7 +775,7 @@ func (hs *clientHandshakeStateTLS13) readServerFinished() error {
  		return err
  	}
  
@@ -1587,7 +1828,7 @@ index 6517776..0effcaf 100644
  
  	return nil
  }
-@@ -806,10 +842,11 @@ func (hs *clientHandshakeStateTLS13) sendClientCertificate() error {
+@@ -806,10 +855,11 @@ func (hs *clientHandshakeStateTLS13) sendClientCertificate() error {
  }
  
  func (hs *clientHandshakeStateTLS13) sendClientFinished() error {
@@ -1600,7 +1841,7 @@ index 6517776..0effcaf 100644
  	}
  
  	if _, err := hs.c.writeHandshakeRecord(finished, hs.transcript); err != nil {
-@@ -819,7 +856,7 @@ func (hs *clientHandshakeStateTLS13) sendClientFinished() error {
+@@ -819,7 +869,7 @@ func (hs *clientHandshakeStateTLS13) sendClientFinished() error {
  	c.setWriteTrafficSecret(hs.suite, QUICEncryptionLevelApplication, hs.trafficSecret)
  
  	if !c.config.SessionTicketsDisabled && c.config.ClientSessionCache != nil {
@@ -1609,7 +1850,7 @@ index 6517776..0effcaf 100644
  	}
  
  	if c.quic != nil {
-@@ -865,8 +902,7 @@ func (c *Conn) handleNewSessionTicket(msg *newSessionTicketMsgTLS13) error {
+@@ -865,8 +915,7 @@ func (c *Conn) handleNewSessionTicket(msg *newSessionTicketMsgTLS13) error {
  		return c.sendAlert(alertInternalError)
  	}
  
@@ -1620,7 +1861,7 @@ index 6517776..0effcaf 100644
  	session := c.sessionState()
  	session.secret = psk
 diff --git a/src/crypto/tls/handshake_messages.go b/src/crypto/tls/handshake_messages.go
-index aa0b7db..ff4690e 100644
+index aa0b7db..b547b15 100644
 --- a/src/crypto/tls/handshake_messages.go
 +++ b/src/crypto/tls/handshake_messages.go
 @@ -89,6 +89,7 @@ type clientHelloMsg struct {
@@ -1631,30 +1872,54 @@ index aa0b7db..ff4690e 100644
  	cookie                           []byte
  	keyShares                        []keyShare
  	earlyData                        bool
-@@ -263,6 +264,22 @@ func (m *clientHelloMsg) marshalMsg(echInner bool) ([]byte, error) {
+@@ -101,7 +102,7 @@ type clientHelloMsg struct {
+ 	extensions []uint16
+ }
+ 
+-func (m *clientHelloMsg) marshalMsg(echInner bool) ([]byte, error) {
++func (m *clientHelloMsg) marshalMsg(echInner, compressScheduleProfile bool) ([]byte, error) {
+ 	var exts cryptobyte.Builder
+ 	if len(m.serverName) > 0 {
+ 		// RFC 6066, Section 3
+@@ -307,6 +308,9 @@ func (m *clientHelloMsg) marshalMsg(echInner bool) ([]byte, error) {
  			})
  		}
  	}
-+	if len(m.scheduleProfiles) > 0 {
++	if len(m.scheduleProfiles) > 0 && echInner && compressScheduleProfile {
++		echOuterExts = append(echOuterExts, extensionScheduleProfile)
++	}
+ 	if len(echOuterExts) > 0 && echInner {
+ 		exts.AddUint16(extensionECHOuterExtensions)
+ 		exts.AddUint16LengthPrefixed(func(exts *cryptobyte.Builder) {
+@@ -317,6 +321,18 @@ func (m *clientHelloMsg) marshalMsg(echInner bool) ([]byte, error) {
+ 			})
+ 		})
+ 	}
++	if len(m.scheduleProfiles) > 0 && (!echInner || !compressScheduleProfile) {
 +		// draft-sullivan-tls-xof-schedule, "Negotiating a KDF":
 +		// ScheduleProfileList { profiles<2..2^16-2> }.
-+		if echInner {
-+			echOuterExts = append(echOuterExts, extensionScheduleProfile)
-+		} else {
-+			exts.AddUint16(extensionScheduleProfile)
++		exts.AddUint16(extensionScheduleProfile)
++		exts.AddUint16LengthPrefixed(func(exts *cryptobyte.Builder) {
 +			exts.AddUint16LengthPrefixed(func(exts *cryptobyte.Builder) {
-+				exts.AddUint16LengthPrefixed(func(exts *cryptobyte.Builder) {
-+					for _, id := range m.scheduleProfiles {
-+						exts.AddUint16(id)
-+					}
-+				})
++				for _, id := range m.scheduleProfiles {
++					exts.AddUint16(id)
++				}
 +			})
-+		}
++		})
 +	}
- 	if len(m.cookie) > 0 {
- 		// RFC 8446, Section 4.2.2
- 		if echInner {
-@@ -598,6 +615,19 @@ func (m *clientHelloMsg) unmarshal(data []byte) bool {
+ 	if len(m.pskIdentities) > 0 { // pre_shared_key must be the last extension
+ 		// RFC 8446, Section 4.2.11
+ 		exts.AddUint16(extensionPreSharedKey)
+@@ -373,7 +389,7 @@ func (m *clientHelloMsg) marshalMsg(echInner bool) ([]byte, error) {
+ }
+ 
+ func (m *clientHelloMsg) marshal() ([]byte, error) {
+-	return m.marshalMsg(false)
++	return m.marshalMsg(false, false)
+ }
+ 
+ // marshalWithoutBinders returns the ClientHello through the
+@@ -598,6 +614,19 @@ func (m *clientHelloMsg) unmarshal(data []byte) bool {
  				}
  				m.supportedVersions = append(m.supportedVersions, vers)
  			}
@@ -1674,7 +1939,7 @@ index aa0b7db..ff4690e 100644
  		case extensionCookie:
  			// RFC 8446, Section 4.2.2
  			if !readUint16LengthPrefixed(&extData, &m.cookie) ||
-@@ -705,6 +735,7 @@ func (m *clientHelloMsg) clone() *clientHelloMsg {
+@@ -705,6 +734,7 @@ func (m *clientHelloMsg) clone() *clientHelloMsg {
  		alpnProtocols:                    slices.Clone(m.alpnProtocols),
  		scts:                             m.scts,
  		supportedVersions:                slices.Clone(m.supportedVersions),
@@ -1682,7 +1947,7 @@ index aa0b7db..ff4690e 100644
  		cookie:                           slices.Clone(m.cookie),
  		keyShares:                        slices.Clone(m.keyShares),
  		earlyData:                        m.earlyData,
-@@ -741,6 +772,11 @@ type serverHelloMsg struct {
+@@ -741,6 +771,11 @@ type serverHelloMsg struct {
  	// HelloRetryRequest extensions
  	cookie        []byte
  	selectedGroup CurveID
@@ -1694,7 +1959,7 @@ index aa0b7db..ff4690e 100644
  }
  
  func (m *serverHelloMsg) marshal() ([]byte, error) {
-@@ -823,6 +859,13 @@ func (m *serverHelloMsg) marshal() ([]byte, error) {
+@@ -823,6 +858,13 @@ func (m *serverHelloMsg) marshal() ([]byte, error) {
  			exts.AddUint16(uint16(m.selectedGroup))
  		})
  	}
@@ -1708,7 +1973,7 @@ index aa0b7db..ff4690e 100644
  	if len(m.supportedPoints) > 0 {
  		exts.AddUint16(extensionSupportedPoints)
  		exts.AddUint16LengthPrefixed(func(exts *cryptobyte.Builder) {
-@@ -983,6 +1026,12 @@ func (m *serverHelloMsg) unmarshal(data []byte) bool {
+@@ -983,6 +1025,12 @@ func (m *serverHelloMsg) unmarshal(data []byte) bool {
  				return false
  			}
  			m.serverNameAck = true
@@ -1722,7 +1987,7 @@ index aa0b7db..ff4690e 100644
  			// Ignore unknown extensions.
  			continue
 diff --git a/src/crypto/tls/handshake_server_tls13.go b/src/crypto/tls/handshake_server_tls13.go
-index b45d7cb..cb5ad67 100644
+index b45d7cb..d28e466 100644
 --- a/src/crypto/tls/handshake_server_tls13.go
 +++ b/src/crypto/tls/handshake_server_tls13.go
 @@ -8,10 +8,8 @@ import (
@@ -1757,7 +2022,7 @@ index b45d7cb..cb5ad67 100644
  
  	// For an overview of the TLS 1.3 handshake, see RFC 8446, Section 2.
  	if err := hs.processClientHello(); err != nil {
-@@ -196,7 +193,17 @@ func (hs *serverHandshakeStateTLS13) processClientHello() error {
+@@ -196,7 +193,21 @@ func (hs *serverHandshakeStateTLS13) processClientHello() error {
  	}
  	c.cipherSuite = hs.suite.id
  	hs.hello.cipherSuite = hs.suite.id
@@ -1765,7 +2030,11 @@ index b45d7cb..cb5ad67 100644
 +
 +	// Select the KDF from the client's schedule_profile offer and send
 +	// the selection in ServerHello before deriving handshake keys.
-+	kdf, kdfCode := selectScheduleProfile(hs.clientHello.scheduleProfiles)
++	var offeredProfiles []uint16
++	if c.quic == nil && !fips140tls.Required() {
++		offeredProfiles = hs.clientHello.scheduleProfiles
++	}
++	kdf, kdfCode := selectScheduleProfile(offeredProfiles)
 +	hs.handshakeSecret = c.scheduleOwner.newSchedule(hs.suite, kdf)
 +	c.kdf = kdf
 +	if kdf != nil {
@@ -1776,7 +2045,7 @@ index b45d7cb..cb5ad67 100644
  
  	// First, if a post-quantum key exchange is available, use one. See
  	// draft-ietf-tls-key-share-prediction-01, Section 4 for why this must be
-@@ -352,7 +359,8 @@ func (hs *serverHandshakeStateTLS13) checkForResumption() error {
+@@ -352,7 +363,8 @@ func (hs *serverHandshakeStateTLS13) checkForResumption() error {
  		}
  
  		pskSuite := cipherSuiteTLS13ByID(sessionState.cipherSuite)
@@ -1786,7 +2055,7 @@ index b45d7cb..cb5ad67 100644
  			continue
  		}
  
-@@ -386,8 +394,10 @@ func (hs *serverHandshakeStateTLS13) checkForResumption() error {
+@@ -386,8 +398,10 @@ func (hs *serverHandshakeStateTLS13) checkForResumption() error {
  			}
  		}
  
@@ -1799,7 +2068,7 @@ index b45d7cb..cb5ad67 100644
  		// Clone the transcript in case a HelloRetryRequest was recorded.
  		transcript := cloneHash(hs.transcript, hs.suite.hash)
  		if transcript == nil {
-@@ -400,22 +410,18 @@ func (hs *serverHandshakeStateTLS13) checkForResumption() error {
+@@ -400,22 +414,18 @@ func (hs *serverHandshakeStateTLS13) checkForResumption() error {
  			return err
  		}
  		transcript.Write(clientHelloBytes)
@@ -1826,7 +2095,7 @@ index b45d7cb..cb5ad67 100644
  			if err := c.quicSetReadSecret(QUICEncryptionLevelEarly, hs.suite.id, earlyTrafficSecret); err != nil {
  				return err
  			}
-@@ -521,6 +527,7 @@ func (hs *serverHandshakeStateTLS13) sendDummyChangeCipherSpec() error {
+@@ -521,6 +531,7 @@ func (hs *serverHandshakeStateTLS13) sendDummyChangeCipherSpec() error {
  
  func (hs *serverHandshakeStateTLS13) doHelloRetryRequest(selectedGroup CurveID) (*keyShare, error) {
  	c := hs.c
@@ -1834,7 +2103,7 @@ index b45d7cb..cb5ad67 100644
  
  	// Make sure the client didn't send extra handshake messages alongside
  	// their initial client_hello. If they sent two client_hello messages,
-@@ -549,6 +556,8 @@ func (hs *serverHandshakeStateTLS13) doHelloRetryRequest(selectedGroup CurveID)
+@@ -549,6 +560,8 @@ func (hs *serverHandshakeStateTLS13) doHelloRetryRequest(selectedGroup CurveID)
  		supportedVersion:  hs.hello.supportedVersion,
  		selectedGroup:     selectedGroup,
  	}
@@ -1843,7 +2112,7 @@ index b45d7cb..cb5ad67 100644
  
  	if hs.echContext != nil {
  		// Compute the acceptance message.
-@@ -557,13 +566,7 @@ func (hs *serverHandshakeStateTLS13) doHelloRetryRequest(selectedGroup CurveID)
+@@ -557,13 +570,7 @@ func (hs *serverHandshakeStateTLS13) doHelloRetryRequest(selectedGroup CurveID)
  		if err := transcriptMsg(helloRetryRequest, confTranscript); err != nil {
  			return nil, err
  		}
@@ -1858,7 +2127,7 @@ index b45d7cb..cb5ad67 100644
  		helloRetryRequest.encryptedClientHello = acceptConfirmation
  	}
  
-@@ -707,7 +710,8 @@ func illegalClientHelloChange(ch, ch1 *clientHelloMsg) bool {
+@@ -707,7 +714,8 @@ func illegalClientHelloChange(ch, ch1 *clientHelloMsg) bool {
  		!bytes.Equal(ch.secureRenegotiation, ch1.secureRenegotiation) ||
  		ch.scts != ch1.scts ||
  		!bytes.Equal(ch.cookie, ch1.cookie) ||
@@ -1868,7 +2137,7 @@ index b45d7cb..cb5ad67 100644
  }
  
  func (hs *serverHandshakeStateTLS13) sendServerParameters() error {
-@@ -721,13 +725,7 @@ func (hs *serverHandshakeStateTLS13) sendServerParameters() error {
+@@ -721,13 +729,7 @@ func (hs *serverHandshakeStateTLS13) sendServerParameters() error {
  			return err
  		}
  		// compute the acceptance message
@@ -1883,7 +2152,7 @@ index b45d7cb..cb5ad67 100644
  		copy(hs.hello.random[32-8:], acceptConfirmation)
  	}
  
-@@ -743,15 +741,11 @@ func (hs *serverHandshakeStateTLS13) sendServerParameters() error {
+@@ -743,15 +745,11 @@ func (hs *serverHandshakeStateTLS13) sendServerParameters() error {
  		return err
  	}
  
@@ -1902,7 +2171,7 @@ index b45d7cb..cb5ad67 100644
  	if err := c.setReadTrafficSecret(hs.suite, QUICEncryptionLevelHandshake, clientSecret, false); err != nil {
  		return err
  	}
-@@ -891,7 +885,7 @@ func (hs *serverHandshakeStateTLS13) sendServerFinished() error {
+@@ -891,7 +889,7 @@ func (hs *serverHandshakeStateTLS13) sendServerFinished() error {
  	c := hs.c
  
  	finished := &finishedMsg{
@@ -1911,7 +2180,7 @@ index b45d7cb..cb5ad67 100644
  	}
  
  	if _, err := hs.c.writeHandshakeRecord(finished, hs.transcript); err != nil {
-@@ -900,10 +894,8 @@ func (hs *serverHandshakeStateTLS13) sendServerFinished() error {
+@@ -900,10 +898,8 @@ func (hs *serverHandshakeStateTLS13) sendServerFinished() error {
  
  	// Derive secrets that take context through the server Finished.
  
@@ -1924,7 +2193,7 @@ index b45d7cb..cb5ad67 100644
  	c.setWriteTrafficSecret(hs.suite, QUICEncryptionLevelApplication, serverSecret)
  
  	if c.quic != nil {
-@@ -921,7 +913,7 @@ func (hs *serverHandshakeStateTLS13) sendServerFinished() error {
+@@ -921,7 +917,7 @@ func (hs *serverHandshakeStateTLS13) sendServerFinished() error {
  		return err
  	}
  
@@ -1933,7 +2202,7 @@ index b45d7cb..cb5ad67 100644
  
  	// If we did not request client certificates, at this point we can
  	// precompute the client finished and roll the transcript forward to send
-@@ -952,7 +944,7 @@ func (hs *serverHandshakeStateTLS13) shouldSendSessionTickets() bool {
+@@ -952,7 +948,7 @@ func (hs *serverHandshakeStateTLS13) shouldSendSessionTickets() bool {
  func (hs *serverHandshakeStateTLS13) sendSessionTickets() error {
  	c := hs.c
  
@@ -1942,7 +2211,7 @@ index b45d7cb..cb5ad67 100644
  	finishedMsg := &finishedMsg{
  		verifyData: hs.clientFinished,
  	}
-@@ -960,7 +952,7 @@ func (hs *serverHandshakeStateTLS13) sendSessionTickets() error {
+@@ -960,7 +956,7 @@ func (hs *serverHandshakeStateTLS13) sendSessionTickets() error {
  		return err
  	}
  
@@ -1951,7 +2220,7 @@ index b45d7cb..cb5ad67 100644
  
  	if !hs.shouldSendSessionTickets() {
  		return nil
-@@ -975,8 +967,7 @@ func (c *Conn) sendSessionTicket(earlyData bool, extra [][]byte) error {
+@@ -975,8 +971,7 @@ func (c *Conn) sendSessionTicket(earlyData bool, extra [][]byte) error {
  	}
  	// ticket_nonce, which must be unique per connection, is always left at
  	// zero because we only ever send one ticket per connection.
@@ -6932,10 +7201,10 @@ index 0000000..c49096d
 +}
 diff --git a/src/crypto/tls/schedule_profile_test.go b/src/crypto/tls/schedule_profile_test.go
 new file mode 100644
-index 0000000..d8e83a8
+index 0000000..fbbdf2a
 --- /dev/null
 +++ b/src/crypto/tls/schedule_profile_test.go
-@@ -0,0 +1,137 @@
+@@ -0,0 +1,527 @@
 +// Copyright 2026 The Go Authors. All rights reserved.
 +// Use of this source code is governed by a BSD-style
 +// license that can be found in the LICENSE file.
@@ -6944,11 +7213,15 @@ index 0000000..d8e83a8
 +
 +import (
 +	"bytes"
++	"context"
++	"crypto/tls/internal/fips140tls"
 +	"crypto/tls/internal/tls13dec"
 +	"errors"
 +	"fmt"
++	"io"
 +	"slices"
 +	"testing"
++	"time"
 +)
 +
 +func TestRequireScheduleProfile(t *testing.T) {
@@ -7073,6 +7346,392 @@ index 0000000..d8e83a8
 +		t.Errorf("scheduleProfile = %#x selected=%v, want 0x0101 true", got.scheduleProfile, got.scheduleProfileSelected)
 +	}
 +}
++
++func TestScheduleProfileQUICProhibition(t *testing.T) {
++	// QUIC client must omit schedule_profile and run HKDF even when configured.
++	clientConfig := testConfig.Clone()
++	clientConfig.MinVersion, clientConfig.MaxVersion = VersionTLS13, VersionTLS13
++	clientConfig.scheduleProfiles = []uint16{scheduleTLS13TurboSHAKE256}
++	serverConfig := testConfig.Clone()
++	serverConfig.MinVersion, serverConfig.MaxVersion = VersionTLS13, VersionTLS13
++
++	cli := newTestQUICClient(t, &QUICConfig{TLSConfig: clientConfig})
++	cli.conn.SetTransportParameters(nil)
++	srv := newTestQUICServer(t, &QUICConfig{TLSConfig: serverConfig})
++	srv.conn.SetTransportParameters(nil)
++	var sawCH bool
++	err := runTestQUICConnection(context.Background(), cli, srv, func(e QUICEvent, src, dst *testQUICConn) bool {
++		if e.Kind == QUICWriteData && src == cli && e.Level == QUICEncryptionLevelInitial && !sawCH {
++			var ch clientHelloMsg
++			if ch.unmarshal(e.Data) {
++				sawCH = true
++				if len(ch.scheduleProfiles) != 0 {
++					t.Errorf("QUIC ClientHello carried schedule_profile %#x", ch.scheduleProfiles)
++				}
++			}
++		}
++		return false
++	})
++	if err != nil {
++		t.Fatalf("QUIC handshake failed: %v", err)
++	}
++	if !sawCH {
++		t.Fatal("did not capture QUIC ClientHello")
++	}
++	if cli.conn.conn.kdf != nil || srv.conn.conn.kdf != nil {
++		t.Fatalf("QUIC negotiated dec kdf: client=%v server=%v", cli.conn.conn.kdf, srv.conn.conn.kdf)
++	}
++
++	// QUIC client with requireScheduleProfile must fail immediately.
++	reqConfig := clientConfig.Clone()
++	reqConfig.requireScheduleProfile = true
++	qReq := newTestQUICClient(t, &QUICConfig{TLSConfig: reqConfig})
++	qReq.conn.SetTransportParameters(nil)
++	if err := qReq.conn.Start(context.Background()); err == nil {
++		t.Fatal("QUIC client with requireScheduleProfile started without error")
++	}
++
++	// QUIC client receiving unsolicited schedule_profile in ServerHello/HRR must send unsupported_extension.
++	c := Client(&discardConn{}, clientConfig)
++	c.quic = &quicState{}
++	hs := &clientHandshakeStateTLS13{
++		c: c,
++		hello: &clientHelloMsg{
++			cipherSuites: []uint16{TLS_AES_128_GCM_SHA256},
++		},
++		serverHello: &serverHelloMsg{
++			vers:                    VersionTLS12,
++			supportedVersion:        VersionTLS13,
++			cipherSuite:             TLS_AES_128_GCM_SHA256,
++			scheduleProfile:         scheduleTLS13TurboSHAKE256,
++			scheduleProfileSelected: true,
++		},
++	}
++	if err := hs.checkServerHelloOrHRR(); err == nil || !errors.Is(c.out.err, alertUnsupportedExtension) {
++		t.Fatalf("QUIC unsolicited schedule_profile: err=%v alert=%v, want unsupported_extension", err, c.out.err)
++	}
++
++	// QUIC server receiving schedule_profile in ClientHello must ignore it and run HKDF.
++	sConn := Server(&discardConn{}, serverConfig)
++	sConn.quic = &quicState{}
++	sConn.vers = VersionTLS13
++	rawClient := Client(&discardConn{}, &Config{
++		InsecureSkipVerify: true,
++		MinVersion:         VersionTLS13,
++		MaxVersion:         VersionTLS13,
++		CurvePreferences:   []CurveID{X25519},
++		scheduleProfiles:   []uint16{scheduleTLS13TurboSHAKE256},
++	})
++	ch, _, _, err := rawClient.makeClientHello()
++	if err != nil {
++		t.Fatal(err)
++	}
++	ch.sessionId = nil
++	ch.quicTransportParameters = []byte{}
++	shs := &serverHandshakeStateTLS13{
++		c:           sConn,
++		ctx:         context.Background(),
++		clientHello: ch,
++	}
++	if err := shs.processClientHello(); err != nil {
++		t.Fatalf("QUIC server processClientHello: %v", err)
++	}
++	if sConn.kdf != nil || shs.hello.scheduleProfileSelected {
++		t.Fatalf("QUIC server selected schedule_profile: kdf=%v selected=%v", sConn.kdf, shs.hello.scheduleProfileSelected)
++	}
++}
++
++func TestScheduleProfileFIPSProhibition(t *testing.T) {
++	runWithFIPSEnabled(t, func(t *testing.T) {
++		if !fips140tls.Required() {
++			t.Fatal("expected fips140tls.Required() == true")
++		}
++		clientConfig := testConfigFIPS140.Clone()
++		clientConfig.MinVersion, clientConfig.MaxVersion = VersionTLS13, VersionTLS13
++		clientConfig.scheduleProfiles = []uint16{scheduleTLS13TurboSHAKE256}
++		serverConfig := testConfigFIPS140.Clone()
++		serverConfig.MinVersion, serverConfig.MaxVersion = VersionTLS13, VersionTLS13
++
++		c := Client(&discardConn{}, clientConfig)
++		ch, _, _, err := c.makeClientHello()
++		if err != nil {
++			t.Fatalf("FIPS makeClientHello: %v", err)
++		}
++		if len(ch.scheduleProfiles) != 0 {
++			t.Fatalf("FIPS ClientHello carried schedule_profile %#x", ch.scheduleProfiles)
++		}
++
++		reqConfig := clientConfig.Clone()
++		reqConfig.requireScheduleProfile = true
++		if _, _, _, err := Client(&discardConn{}, reqConfig).makeClientHello(); err == nil {
++			t.Fatal("FIPS makeClientHello accepted requireScheduleProfile")
++		}
++
++		// End-to-end handshake in FIPS mode runs HKDF.
++		cPipe, sPipe := localPipe(t)
++		srvErr := make(chan error, 1)
++		srv := Server(sPipe, serverConfig)
++		go func() {
++			err := srv.Handshake()
++			sPipe.Close()
++			srvErr <- err
++		}()
++		cli := Client(cPipe, clientConfig)
++		if err := cli.Handshake(); err != nil {
++			t.Fatalf("FIPS client handshake: %v", err)
++		}
++		cPipe.Close()
++		if err := <-srvErr; err != nil {
++			t.Fatalf("FIPS server handshake: %v", err)
++		}
++		if cli.kdf != nil || srv.kdf != nil {
++			t.Fatalf("FIPS handshake negotiated dec kdf: client=%v server=%v", cli.kdf, srv.kdf)
++		}
++
++		// FIPS server must also ignore schedule_profile even if a non-FIPS client offers it.
++		chWithProfile := ch.clone()
++		chWithProfile.scheduleProfiles = []uint16{scheduleTLS13TurboSHAKE256}
++		sConn := Server(&discardConn{}, serverConfig)
++		sConn.vers = VersionTLS13
++		shs := &serverHandshakeStateTLS13{c: sConn, ctx: context.Background(), clientHello: chWithProfile}
++		if err := shs.processClientHello(); err != nil {
++			t.Fatalf("FIPS server processClientHello: %v", err)
++		}
++		if sConn.kdf != nil || shs.hello.scheduleProfileSelected {
++			t.Fatalf("FIPS server selected schedule_profile: kdf=%v selected=%v", sConn.kdf, shs.hello.scheduleProfileSelected)
++		}
++	})
++}
++
++func TestScheduleProfileForbiddenRFC9258IDs(t *testing.T) {
++	for _, id := range []uint16{0x0000, 0x0001, 0x0002} {
++		cfg := testConfig.Clone()
++		cfg.MinVersion, cfg.MaxVersion = VersionTLS13, VersionTLS13
++		cfg.scheduleProfiles = []uint16{id}
++		if _, _, _, err := Client(&discardConn{}, cfg).makeClientHello(); err == nil {
++			t.Errorf("makeClientHello accepted forbidden KDF ID %#04x", id)
++		}
++	}
++}
++
++func TestScheduleProfileTLS12Guard(t *testing.T) {
++	// Client offering only TLS 1.2 must not send schedule_profile.
++	cfg12 := testConfig.Clone()
++	cfg12.MinVersion, cfg12.MaxVersion = VersionTLS12, VersionTLS12
++	cfg12.scheduleProfiles = []uint16{scheduleTLS13TurboSHAKE256}
++	ch, _, _, err := Client(&discardConn{}, cfg12).makeClientHello()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(ch.scheduleProfiles) != 0 {
++		t.Fatalf("TLS 1.2 ClientHello carried schedule_profile %#x", ch.scheduleProfiles)
++	}
++	cfg12Req := cfg12.Clone()
++	cfg12Req.requireScheduleProfile = true
++	if _, _, _, err := Client(&discardConn{}, cfg12Req).makeClientHello(); err == nil {
++		t.Fatal("TLS 1.2-only client accepted requireScheduleProfile")
++	}
++
++	// Client with MinVersion=TLS12, MaxVersion=TLS13 and requireScheduleProfile must
++	// not advertise TLS 1.2 in supported_versions and must fail against a TLS 1.2 server.
++	cliCfg := testConfig.Clone()
++	cliCfg.MinVersion, cliCfg.MaxVersion = VersionTLS12, VersionTLS13
++	cliCfg.scheduleProfiles = []uint16{scheduleTLS13TurboSHAKE256}
++	cliCfg.requireScheduleProfile = true
++	reqCH, _, _, err := Client(&discardConn{}, cliCfg).makeClientHello()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !slices.Equal(reqCH.supportedVersions, []uint16{VersionTLS13}) {
++		t.Fatalf("requireScheduleProfile supportedVersions = %#x, want [0x0304]", reqCH.supportedVersions)
++	}
++	srvCfg := testConfig.Clone()
++	srvCfg.MinVersion, srvCfg.MaxVersion = VersionTLS12, VersionTLS12
++
++	c, s := localPipe(t)
++	deadline := time.Now().Add(5 * time.Second)
++	c.SetDeadline(deadline)
++	s.SetDeadline(deadline)
++	srvDone := make(chan struct{})
++	go func() {
++		Server(s, srvCfg).Handshake()
++		s.Close()
++		close(srvDone)
++	}()
++	cli := Client(c, cliCfg)
++	err = cli.Handshake()
++	c.Close()
++	<-srvDone
++	if err == nil {
++		t.Fatal("TLS 1.2 server succeeded despite requireScheduleProfile")
++	}
++
++	// Illicit schedule_profile in a TLS 1.2 ServerHello: illegal_parameter if offered, unsupported_extension if not.
++	for _, offered := range []bool{false, true} {
++		t.Run(fmt.Sprintf("illicitTLS12/offered=%v", offered), func(t *testing.T) {
++			cCfg := testConfig.Clone()
++			cCfg.MinVersion, cCfg.MaxVersion = VersionTLS12, VersionTLS13
++			if offered {
++				cCfg.scheduleProfiles = []uint16{scheduleTLS13TurboSHAKE256}
++			}
++			cPipe, sPipe := localPipe(t)
++			cPipe.SetDeadline(time.Now().Add(5 * time.Second))
++			sPipe.SetDeadline(time.Now().Add(5 * time.Second))
++			go func() {
++				defer sPipe.Close()
++				srv := Server(sPipe, srvCfg)
++				msg, err := srv.readHandshake(nil)
++				if err != nil {
++					return
++				}
++				clientHello := msg.(*clientHelloMsg)
++				sh := &serverHelloMsg{
++					vers:                    VersionTLS12,
++					random:                  make([]byte, 32),
++					sessionId:               clientHello.sessionId,
++					cipherSuite:             TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
++					scheduleProfile:         scheduleTLS13TurboSHAKE256,
++					scheduleProfileSelected: true,
++				}
++				srv.writeHandshakeRecord(sh, nil)
++				io.Copy(io.Discard, sPipe)
++			}()
++			cli := Client(cPipe, cCfg)
++			err := cli.Handshake()
++			cPipe.Close()
++			wantAlert := alertUnsupportedExtension
++			if offered {
++				wantAlert = alertIllegalParameter
++			}
++			if err == nil || !errors.Is(cli.out.err, wantAlert) {
++				t.Fatalf("illicit TLS 1.2 schedule_profile (offered=%v): err=%v alert=%v, want %v", offered, err, cli.out.err, wantAlert)
++			}
++		})
++	}
++}
++
++func TestScheduleProfilePostHRRUnsolicitedAlert(t *testing.T) {
++	suite := cipherSuiteTLS13ByID(TLS_AES_128_GCM_SHA256)
++	c := Client(&discardConn{}, &Config{})
++	hs := &clientHandshakeStateTLS13{
++		c:            c,
++		suite:        suite,
++		masterSecret: newTLS13Schedule(suite, nil), // HKDF selected in HRR
++		hello: &clientHelloMsg{
++			cipherSuites: []uint16{TLS_AES_128_GCM_SHA256},
++		},
++		serverHello: &serverHelloMsg{
++			vers:                    VersionTLS12,
++			supportedVersion:        VersionTLS13,
++			cipherSuite:             TLS_AES_128_GCM_SHA256,
++			scheduleProfile:         scheduleTLS13TurboSHAKE256,
++			scheduleProfileSelected: true,
++		},
++	}
++	if err := hs.checkServerHelloOrHRR(); err == nil || !errors.Is(c.out.err, alertUnsupportedExtension) {
++		t.Fatalf("post-HRR unsolicited schedule_profile: err=%v alert=%v, want unsupported_extension", err, c.out.err)
++	}
++}
++
++func TestScheduleProfileECHUncomputableConfirmationAlert(t *testing.T) {
++	for _, outerOffered := range []bool{false, true} {
++		t.Run(fmt.Sprintf("outerOffered=%v", outerOffered), func(t *testing.T) {
++			c := Client(&discardConn{}, &Config{})
++			outer := &clientHelloMsg{cipherSuites: []uint16{TLS_AES_128_GCM_SHA256}}
++			if outerOffered {
++				outer.scheduleProfiles = []uint16{scheduleTLS13TurboSHAKE256}
++			}
++			inner := &clientHelloMsg{
++				cipherSuites:     []uint16{TLS_AES_128_GCM_SHA256},
++				scheduleProfiles: []uint16{scheduleTLS13TurboSHAKE256},
++			}
++			hs := &clientHandshakeStateTLS13{
++				c:          c,
++				hello:      outer,
++				echContext: &echClientContext{innerHello: inner},
++				serverHello: &serverHelloMsg{
++					vers:                    VersionTLS12,
++					supportedVersion:        VersionTLS13,
++					cipherSuite:             TLS_AES_128_GCM_SHA256,
++					scheduleProfile:         0x9999,
++					scheduleProfileSelected: true,
++				},
++			}
++			wantAlert := alertUnsupportedExtension
++			if outerOffered {
++				wantAlert = alertIllegalParameter
++			}
++			if err := hs.checkServerHelloOrHRR(); err == nil || !errors.Is(c.out.err, wantAlert) {
++				t.Fatalf("uncomputable ECH confirmation (outerOffered=%v): err=%v alert=%v, want %v", outerOffered, err, c.out.err, wantAlert)
++			}
++		})
++	}
++}
++
++func TestScheduleProfileECHCompression(t *testing.T) {
++	for _, tc := range []struct {
++		name           string
++		outerProfiles  []uint16
++		innerProfiles  []uint16
++		wantCompressed bool
++	}{
++		{"matching", []uint16{scheduleTLS13TurboSHAKE256}, []uint16{scheduleTLS13TurboSHAKE256}, true},
++		{"outer-empty", nil, []uint16{scheduleTLS13TurboSHAKE256}, false},
++		{"different", []uint16{scheduleTLS13SHAKE256}, []uint16{scheduleTLS13TurboSHAKE256}, false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			cfg := testConfig.Clone()
++			cfg.MinVersion, cfg.MaxVersion = VersionTLS13, VersionTLS13
++			cfg.ServerName = "secret.example"
++			decECHConfig(t, cfg, testConfig.Clone())
++			cfg.scheduleProfiles = tc.innerProfiles
++			c := Client(&discardConn{}, cfg)
++			outer, _, ech, err := c.makeClientHello()
++			if err != nil {
++				t.Fatal(err)
++			}
++			inner := outer.clone()
++			outer.serverName = string(ech.config.PublicName)
++			outer.scheduleProfiles = tc.outerProfiles
++			outer.encryptedClientHello = nil
++			outerBytes, err := outer.marshal()
++			if err != nil {
++				t.Fatal(err)
++			}
++			outer.original = outerBytes
++
++			compressed := slices.Equal(outer.scheduleProfiles, inner.scheduleProfiles)
++			if compressed != tc.wantCompressed {
++				t.Fatalf("compressed = %v, want %v", compressed, tc.wantCompressed)
++			}
++			encoded, err := encodeInnerClientHello(inner, int(ech.config.MaxNameLength), compressed)
++			if err != nil {
++				t.Fatal(err)
++			}
++			// Check whether extensionScheduleProfile appears verbatim in encoded inner hello.
++			verbatimPrefix := []byte{0xff, 0xa6, 0x00, 0x04, 0x00, 0x02}
++			hasVerbatim := bytes.Contains(encoded, verbatimPrefix)
++			if hasVerbatim == tc.wantCompressed {
++				t.Fatalf("encoded inner hasVerbatim=%v, wantCompressed=%v", hasVerbatim, tc.wantCompressed)
++			}
++
++			reconstructed, err := decodeInnerClientHello(outer, encoded)
++			if err != nil {
++				t.Fatalf("decodeInnerClientHello: %v", err)
++			}
++			wantInnerBytes, err := inner.marshal()
++			if err != nil {
++				t.Fatal(err)
++			}
++			if !bytes.Equal(reconstructed.original, wantInnerBytes) {
++				t.Errorf("reconstructed inner ClientHello bytes differ from inner.marshal()")
++			}
++			if !slices.Equal(reconstructed.scheduleProfiles, tc.innerProfiles) {
++				t.Errorf("reconstructed scheduleProfiles = %#x, want %#x", reconstructed.scheduleProfiles, tc.innerProfiles)
++			}
++		})
++	}
++}
 diff --git a/src/crypto/tls/ticket.go b/src/crypto/tls/ticket.go
 index 11f7efd..2eefaff 100644
 --- a/src/crypto/tls/ticket.go
@@ -7165,7 +7824,7 @@ index 11f7efd..2eefaff 100644
  		alpnProtocol:     c.clientProtocol,
  		peerCertificates: c.peerCertificates,
 diff --git a/src/crypto/tls/tls_test.go b/src/crypto/tls/tls_test.go
-index 8632239..971d064 100644
+index 8632239..283ab74 100644
 --- a/src/crypto/tls/tls_test.go
 +++ b/src/crypto/tls/tls_test.go
 @@ -971,7 +971,7 @@ func TestCloneNonFuncFields(t *testing.T) {
@@ -7177,10 +7836,11 @@ index 8632239..971d064 100644
  			continue // these are unexported fields that are handled separately
  		default:
  			t.Errorf("all fields must be accounted for, but saw unknown field %q", fn)
-@@ -980,6 +980,7 @@ func TestCloneNonFuncFields(t *testing.T) {
+@@ -980,6 +980,8 @@ func TestCloneNonFuncFields(t *testing.T) {
  	// Set the unexported fields related to session ticket keys, which are copied with Clone().
  	c1.autoSessionTicketKeys = []ticketKey{c1.ticketKeyFromBytes(c1.SessionTicketKey)}
  	c1.sessionTicketKeys = []ticketKey{c1.ticketKeyFromBytes(c1.SessionTicketKey)}
++	c1.scheduleProfiles = []uint16{scheduleTLS13TurboSHAKE256}
 +	c1.requireScheduleProfile = true
  
  	c2 := c1.Clone()
