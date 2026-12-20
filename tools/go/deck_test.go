@@ -165,3 +165,30 @@ func TestDeckRejectsDrvLabel(t *testing.T) {
 		}
 	}
 }
+
+func TestDeckAbsorbOversizedIsAtomic(t *testing.T) {
+	d := SHAKE256.Init()
+	d.Absorb("psk_", bytes.Repeat([]byte{0x11}, SecretLen))
+	before := d.Clone()
+	seq := append([]byte(nil), d.seq...)
+	deckMustPanic(t, func() { d.Absorb("shs_", make([]byte, maxFrame+1)) })
+	if d.ended || !bytes.Equal(d.seq, seq) {
+		t.Fatal("oversized Absorb mutated deck sequence")
+	}
+	if !bytes.Equal(d.Final("rss", nil), before.Final("rss", nil)) {
+		t.Fatal("deck unusable or changed after oversized Absorb panic")
+	}
+}
+
+func TestFrameClearsOldBackingArray(t *testing.T) {
+	old := make([]byte, 4, 4)
+	copy(old, []byte{0xde, 0xad, 0xbe, 0xef})
+	grown := frame(old, old)
+	want := []byte{0xde, 0xad, 0xbe, 0xef, 0x00, 0x04, 0xde, 0xad, 0xbe, 0xef}
+	if !bytes.Equal(grown, want) {
+		t.Fatalf("aliased frame result = %x, want %x", grown, want)
+	}
+	if !bytes.Equal(old, make([]byte, len(old))) {
+		t.Fatalf("old backing array was not cleared: %x", old)
+	}
+}

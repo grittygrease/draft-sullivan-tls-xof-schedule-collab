@@ -56,6 +56,13 @@ func frame(dst, x []byte) []byte {
 	if len(x) > maxFrame {
 		panic("tls13deck: input exceeds the 0xFFFF frame capacity")
 	}
+	if needed := len(dst) + 2 + len(x); needed > cap(dst) {
+		old := dst
+		dst = make([]byte, len(old), max(needed, 2*cap(old)))
+		copy(dst, old)
+		// x may alias old, so clear only after both appends finish.
+		defer clear(old[:cap(old)])
+	}
 	dst = binary.BigEndian.AppendUint16(dst, uint16(len(x)))
 	return append(dst, x...)
 }
@@ -153,6 +160,9 @@ func (p *Profile) FromSecret(secret []byte) *Deck {
 // seed frames a seed under its tag: frame("seed") || frame(secret).
 func (d *Deck) seed(secret []byte) {
 	d.requireLive()
+	if len(secret) > maxFrame {
+		panic("tls13deck: input exceeds the 0xFFFF frame capacity")
+	}
 	d.seq = frame(d.seq, []byte(tagSeed))
 	d.seq = frame(d.seq, secret)
 }
@@ -177,6 +187,9 @@ func (d *Deck) Absorb(tag string, v []byte) {
 	case "psk_", "shs_", "th__", "ctx_":
 	default:
 		panic("tls13deck: invalid Absorb tag")
+	}
+	if len(v) > maxFrame {
+		panic("tls13deck: input exceeds the 0xFFFF frame capacity")
 	}
 	d.seq = frame(d.seq, []byte(tag))
 	d.seq = frame(d.seq, v)
@@ -232,7 +245,11 @@ func (d *Deck) DeriveN(outputs []Output, context []byte) [][]byte {
 func (d *Deck) deriveN(outputs []Output, context []byte, allowDrv bool) [][]byte {
 	d.requireLive()
 	total := validateOutputs(outputs, 2, "tls13deck", allowDrv)
+	if len(context) > maxFrame {
+		panic("tls13deck: input exceeds the 0xFFFF frame capacity")
+	}
 	seq := append([]byte(nil), d.seq...)
+	defer func() { clear(seq[:cap(seq)]) }()
 	if len(context) != 0 {
 		seq = frame(seq, []byte(d.ctag))
 		seq = frame(seq, context)
@@ -287,8 +304,12 @@ func (d *Deck) derive(label string, context []byte, allowDrv bool, lengths ...in
 		panic("tls13deck: output length out of range")
 	}
 	checkLabel(label, allowDrv)
+	if len(context) > maxFrame {
+		panic("tls13deck: input exceeds the 0xFFFF frame capacity")
+	}
 	seq := make([]byte, len(d.seq), len(d.seq)+len(context)+len(label)+32)
 	copy(seq, d.seq)
+	defer func() { clear(seq[:cap(seq)]) }()
 	if len(context) > 0 {
 		seq = frame(seq, []byte(d.ctag))
 		seq = frame(seq, context)
@@ -367,7 +388,7 @@ func (d *Deck) requireLive() {
 // later operation, including another Destroy, panics.
 func (d *Deck) Destroy() {
 	d.requireLive()
-	erase(d.seq)
+	clear(d.seq[:cap(d.seq)])
 	d.seq = nil
 	d.ended = true
 }
