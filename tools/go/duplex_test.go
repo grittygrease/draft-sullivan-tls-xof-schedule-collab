@@ -113,6 +113,21 @@ func TestDuplexRefusesLongInput(t *testing.T) {
 			}
 		})
 	}
+	// Public (unkeyed) Ratchet also refuses pending input exceeding 8192 octets.
+	t.Run("public Ratchet", func(t *testing.T) {
+		trace := newDuplexTrace()
+		p := newDuplexProfile(trace)
+		d := p.Init()
+		d.Absorb("th__", make([]byte, 8193))
+		before := *d
+		pending := append([]byte(nil), d.pending...)
+		calls, engines, ratchets := len(trace.Calls), p.nextEngine, p.nextRatchet
+		duplexMustPanic(t, func() { d.Ratchet() })
+		if d.state != before.state || d.ended != before.ended || d.holdsSecret != before.holdsSecret ||
+			!bytes.Equal(d.pending, pending) || len(trace.Calls) != calls || p.nextEngine != engines || p.nextRatchet != ratchets {
+			t.Fatal("refused public Ratchet changed engine or trace")
+		}
+	})
 	// The bound includes both pending input and the output tail.
 	p := newDuplexProfile(newDuplexTrace())
 	d := p.FromSecret(make([]byte, 8161)) // 8 + 8 + 8161 + 15 = 8192.
@@ -370,9 +385,12 @@ func TestDuplexFramingValidationAndLifecycle(t *testing.T) {
 	ended := d.Clone()
 	ended.Final("rss", nil)
 	for _, op := range []func(){
-		func() { ended.Clone() }, func() { ended.Destroy() }, func() { ended.Absorb("seed", nil) },
+		func() { ended.Clone() }, func() { ended.Destroy() }, func() { ended.Absorb("psk_", nil) },
 		func() { ended.Derive("rss", nil) }, func() { ended.Final("rss", nil) },
-		func() { ended.DeriveN([]Output{{"cat", 64}, {"sat", 64}}, nil) }, func() { ended.Ratchet() },
+		func() { ended.DeriveN([]Output{{"cat", 64}, {"sat", 64}}, nil) },
+		func() { ended.FinalN([]Output{{"cat", 64}, {"sat", 64}}, nil) },
+		func() { ended.Ratchet() },
+		func() { ended.RatchetN([]Output{{"rbk", 64}}) },
 	} {
 		duplexMustPanic(t, op)
 	}

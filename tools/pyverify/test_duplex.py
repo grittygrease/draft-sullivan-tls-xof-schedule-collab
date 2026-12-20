@@ -73,6 +73,16 @@ def test_duplex_refuses_long_input():
         assert len(trace.calls) == calls                # no Keccak-p call made
         assert trace.new_ratchet() == 0                 # a refused Ratchet takes no number
         d.clone()                                       # still live
+    # Public (unkeyed) Ratchet also refuses pending input exceeding 8192 octets.
+    trace = dx.Trace()
+    d = dx.init(trace=trace).absorb(b"th__", b"t" * 8200)
+    before = snapshot(d)
+    with pytest.raises(dx.InputTooLong):
+        d.ratchet()
+    assert snapshot(d) == before
+    assert trace.calls == []
+    assert trace.new_ratchet() == 0
+    d.clone()
 
 
 def test_input_of_exactly_8192_octets_is_accepted():
@@ -244,10 +254,14 @@ def test_rule_r_no_secret_makes_no_call_and_carries_pending():
 def test_rule_r_secret_no_outputs():
     trace = dx.Trace()
     e = secret_engine(trace)
+    pending = e.pending
     h = e.ratchet()
     assert [(c["op"], c["input_len"], c["released"], c["trailer"], c["ratchet"]) for c in trace.calls] == [
         ("absorb_only", 80, 0, 22, 0), ("closing", 0, 0, 22, 0)]
-    assert h.secret and h.pending == b"" and h.lanes == e.lanes and h.ctag == b"th__"
+    expected = run_x(pending, dx.E_RATCHET)
+    dx.od(expected, b"", dx.cat(dx.E_RATCHET, 1))
+    assert h.secret and h.pending == b"" and h.lanes == expected and h.ctag == b"th__"
+    assert e.ended and e.lanes == [0] * 25 and e.pending == b"" and not e.secret
     # Nothing pending: the absorb-only call is still made, an empty padded block, and differs from closing.
     trace = dx.Trace()
     e = secret_engine(trace)
@@ -319,11 +333,19 @@ def test_clone_copies_state_pending_and_flag():
 
 def test_ended_engines_refuse_everything():
     for end in (lambda d: d.final(b"fin"), lambda d: d.final_n([(b"fin", 64), (b"key", 28)]),
-                lambda d: d.ratchet(), lambda d: d.ratchet([(b"rbk", 64)])):
+                lambda d: d.ratchet(), lambda d: d.ratchet([(b"rbk", 64)]),
+                lambda d: d.destroy()):
         d = secret_engine()
+        d.derive(b"fin")                                # populate nonzero lanes
+        d.absorb(b"th__", b"t")                         # populate pending
+        assert d.lanes != [0] * 25 and d.pending != b""
         end(d)
+        assert d.ended and d.lanes == [0] * 25 and d.pending == b"" and not d.secret
         for use in (lambda d: d.clone(), lambda d: d.absorb(b"psk_", b"x"), lambda d: d.derive(b"fin"),
-                    lambda d: d.final(b"fin"), lambda d: d.ratchet()):
+                    lambda d: d.derive_n([(b"fin", 64), (b"key", 28)]),
+                    lambda d: d.final(b"fin"), lambda d: d.final_n([(b"fin", 64), (b"key", 28)]),
+                    lambda d: d.ratchet(), lambda d: d.ratchet([(b"rbk", 64)]),
+                    lambda d: d.destroy()):
             with pytest.raises(dx.EngineEnded):
                 use(d)
 

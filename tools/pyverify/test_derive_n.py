@@ -66,7 +66,7 @@ class DeriveNTests(unittest.TestCase):
                             t, (b"cat", b"sat", b"exs"), sf)
                         checkpoints.append(t["input"] + v.frame(b"th__")
                                            + v.frame(cf))
-                        v.derive(p, t, b"rss", cf)
+                        v.final(p, t, b"rss", cf)
                         for secret in (client_ap, server_ap):
                             v.final_n(p, v.init(secret),
                                       [(b"upd", 64), (b"key", nk + 12)])

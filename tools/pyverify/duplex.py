@@ -95,7 +95,7 @@ class InputTooLong(ValueError):
 
 
 class EngineEnded(RuntimeError):
-    """The engine was ended by Final, FinalN or Ratchet."""
+    """The engine was ended by Final, FinalN, Ratchet or Destroy."""
 
 
 class Trace:
@@ -228,6 +228,13 @@ class DuplexEngine:
         self._live()
         return self._copy()
 
+    def destroy(self):
+        self._live()
+        self.lanes = [0] * 25
+        self.pending = b""
+        self.secret = False
+        self.ended = True
+
     def absorb(self, tag, value):
         self._live()
         if tag not in VALID_TAGS:
@@ -254,12 +261,12 @@ class DuplexEngine:
 
     def final(self, label, context=None, l=SECRET_LEN):
         value = self.derive(label, context, l, E_FINAL, "final")
-        self.ended = True
+        self.destroy()
         return value
 
     def final_n(self, descriptors, context=None):
         values = self.derive_n(descriptors, context, E_FINAL, "final")
-        self.ended = True
+        self.destroy()
         return values
 
     def ratchet(self, descriptors=None):
@@ -272,6 +279,8 @@ class DuplexEngine:
                 # Rule R gives no case for outputs from an engine without a secret (the appendix: every
                 # Ratchet with outputs runs on an engine that holds a secret). Refuse rather than guess.
                 raise ValueError("Ratchet with outputs on an engine that holds no secret is not defined")
+            if len(self.pending) > MAX_INPUT:
+                raise InputTooLong(f"call input of {len(self.pending)} octets exceeds {MAX_INPUT}")
             if self.trace is not None:
                 self.trace.new_ratchet()            # a Ratchet takes a number even with no call
             successor = self._copy()                # pending input carries forward, state continues
@@ -296,7 +305,7 @@ class DuplexEngine:
             successor = self._copy()
             successor.secret = True
         successor.ctag = b"th__"                    # Ratchet returns a live stage trunk
-        self.ended = True
+        self.destroy()
         if specs is None:
             return successor
         return (successor, *outputs)

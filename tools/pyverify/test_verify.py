@@ -26,6 +26,13 @@ class EngineLifecycleTests(unittest.TestCase):
                                  verify.final(profile, expected, b"rss", b"checkpoint"))
                 with self.assertRaisesRegex(RuntimeError, "ended"):
                     engine.absorb(tag=b"shs_", value=b"later")
+                doomed = profile.from_secret(b"secret")
+                doomed.destroy()
+                self.assertIsNone(doomed.state["input"])
+                with self.assertRaisesRegex(RuntimeError, "ended"):
+                    doomed.destroy()
+                with self.assertRaisesRegex(RuntimeError, "ended"):
+                    doomed.final(b"rss")
 
     def test_retired_engines_reject_every_operation(self):
         for profile in (verify.SHAKE256, verify.TURBOSHAKE256):
@@ -36,6 +43,7 @@ class EngineLifecycleTests(unittest.TestCase):
                 "Ratchet": lambda d: verify.ratchet(profile, d),
                 "Ratchet with outputs": lambda d: verify.ratchet(
                     profile, d, [(b"rbk", 64)]),
+                "Destroy": lambda d: verify.destroy(d),
             }
             operations = {
                 "Absorb": lambda d: verify.absorb(d, b"psk_", b"x"),

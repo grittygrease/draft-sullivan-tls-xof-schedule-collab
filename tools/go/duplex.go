@@ -334,11 +334,13 @@ func (d *Duplex) ratchet(outputs []Output) (*Duplex, [][]byte) {
 			panic("duplex: Ratchet outputs require a secret")
 		}
 		input, total = d.inputFor(outputs, nil, 1)
-	} else if d.holdsSecret {
+	} else {
 		if len(d.pending) > duplexMaxInput {
 			panic("duplex: call input exceeds 8192 octets")
 		}
-		input = append([]byte(nil), d.pending...)
+		if d.holdsSecret {
+			input = append([]byte(nil), d.pending...)
+		}
 	}
 	number := d.p.nextRatchet
 	d.p.nextRatchet++

@@ -261,6 +261,11 @@ def final_n(p, d, descriptors, context=None):
     return values
 
 
+def destroy(d):
+    _sequence(d)
+    d["input"] = None
+
+
 def ratchet(p, d, descriptors=None):
     _sequence(d)
     if descriptors is None:
@@ -313,6 +318,9 @@ class XOFEngine:
             return XOFEngine(self.profile, result)
         successor, *outputs = result
         return (XOFEngine(self.profile, successor), *outputs)
+
+    def destroy(self):
+        destroy(self.state)
 
 
 # ---------------------------------------------------------------- Output
