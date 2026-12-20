@@ -2059,10 +2059,10 @@ index 0000000..e84e7e7
 +}
 diff --git a/src/crypto/tls/internal/tls13dec/dec.go b/src/crypto/tls/internal/tls13dec/dec.go
 new file mode 100644
-index 0000000..f215068
+index 0000000..db5c69c
 --- /dev/null
 +++ b/src/crypto/tls/internal/tls13dec/dec.go
-@@ -0,0 +1,333 @@
+@@ -0,0 +1,348 @@
 +// Copyright 2026 The Go Authors. All rights reserved.
 +// Use of this source code is governed by a BSD-style
 +// license that can be found in the LICENSE file.
@@ -2166,6 +2166,10 @@ index 0000000..f215068
 +	return scheduleLabel
 +}
 +
++type seedAbsorber interface {
++	absorbSeed([]byte)
++}
++
 +// initEngine implements Init([seed]). An explicitly supplied empty seed
 +// is framed; omitting the argument omits the seed item entirely.
 +func (p *Profile) initEngine(seed ...[]byte) Engine {
@@ -2178,7 +2182,7 @@ index 0000000..f215068
 +	}
 +	d := p.newEngine(p, ctag)
 +	if len(seed) == 1 {
-+		d.Absorb("seed", seed[0])
++		d.(seedAbsorber).absorbSeed(seed[0])
 +	}
 +	return d
 +}
@@ -2207,13 +2211,21 @@ index 0000000..f215068
 +}
 +func validateAbsorb(tag string, value []byte) {
 +	switch tag {
-+	case "psk_", "shs_", "seed", "th__", "ctx_":
++	case "psk_", "shs_", "th__", "ctx_":
 +	default:
 +		panic("tls13dec: invalid Absorb tag")
 +	}
 +	if len(value) > maxFrame {
 +		panic("tls13dec: input exceeds frame limit")
 +	}
++}
++func (d *xofEngine) absorbSeed(value []byte) {
++	d.requireLive()
++	if len(value) > maxFrame {
++		panic("tls13dec: input exceeds frame limit")
++	}
++	d.absorbFrame([]byte("seed"))
++	d.absorbFrame(value)
 +}
 +func (d *xofEngine) Absorb(tag string, value []byte) {
 +	d.requireLive()
@@ -2235,14 +2247,14 @@ index 0000000..f215068
 +	}
 +	return false
 +}
-+func validateOutputs(outputs []output, minimum int) int {
++func validateOutputs(outputs []output, minimum int, allowDrv bool) int {
 +	if len(outputs) < minimum || len(outputs) > maxFrame {
 +		panic("tls13dec: invalid output count")
 +	}
 +	total := 0
 +	seen := make(map[string]bool, len(outputs))
 +	for _, o := range outputs {
-+		if !registeredLabel(o.label) || seen[o.label] || o.length < 1 || o.length > maxFrame-total {
++		if !registeredLabel(o.label) || (!allowDrv && o.label == "drv") || seen[o.label] || o.length < 1 || o.length > maxFrame-total {
 +			panic("tls13dec: invalid output descriptor")
 +		}
 +		seen[o.label] = true
@@ -2290,9 +2302,9 @@ index 0000000..f215068
 +	}
 +	return result
 +}
-+func (d *xofEngine) derive(outputs []output, context []byte, minimum int) [][]byte {
++func (d *xofEngine) derive(outputs []output, context []byte, minimum int, allowDrv bool) [][]byte {
 +	d.requireLive()
-+	total := validateOutputs(outputs, minimum)
++	total := validateOutputs(outputs, minimum, allowDrv)
 +	tail := outputTail(outputs, d.ctag, context)
 +	defer clear(tail)
 +	c := d.x.clone()
@@ -2303,10 +2315,10 @@ index 0000000..f215068
 +	return splitOutputs(buf, outputs)
 +}
 +func (d *xofEngine) Derive(label string, context []byte, n int) []byte {
-+	return d.derive([]output{{label, n}}, context, 1)[0]
++	return d.derive([]output{{label, n}}, context, 1, false)[0]
 +}
 +func (d *xofEngine) DeriveN(outputs []output, context []byte) [][]byte {
-+	return d.derive(outputs, context, 2)
++	return d.derive(outputs, context, 2, false)
 +}
 +func (d *xofEngine) Final(label string, context []byte, n int) []byte {
 +	out := d.Derive(label, context, n)
@@ -2322,22 +2334,25 @@ index 0000000..f215068
 +	d.requireLive()
 +	return &xofEngine{p: d.p, x: d.x.clone(), ctag: d.ctag}
 +}
-+func (d *xofEngine) Ratchet() Engine { return d.ratchetResidue(d.Derive("drv", nil, SecretSize)) }
++func (d *xofEngine) Ratchet() Engine {
++	return d.ratchetResidue(d.derive([]output{{"drv", SecretSize}}, nil, 1, true)[0])
++}
 +func (d *xofEngine) RatchetN(outputs []output) (Engine, [][]byte) {
 +	d.requireLive()
 +	if len(outputs) < 1 || len(outputs) >= maxFrame {
 +		panic("tls13dec: invalid Ratchet output count")
 +	}
++	validateOutputs(outputs, 1, false)
 +	augmented := append([]output(nil), outputs...)
 +	augmented = append(augmented, output{"drv", SecretSize})
-+	values := d.DeriveN(augmented, nil)
++	values := d.derive(augmented, nil, 2, true)
 +	next := d.ratchetResidue(values[len(outputs)])
 +	values[len(outputs)] = nil
 +	return next, values[:len(outputs):len(outputs)]
 +}
 +func (d *xofEngine) ratchetResidue(residue []byte) Engine {
 +	next := d.p.newEngine(d.p, "th__")
-+	next.Absorb("seed", residue)
++	next.(seedAbsorber).absorbSeed(residue)
 +	clear(residue)
 +	d.Destroy()
 +	return next
@@ -2460,10 +2475,10 @@ index 0000000..faca398
 +}
 diff --git a/src/crypto/tls/internal/tls13dec/duplex.go b/src/crypto/tls/internal/tls13dec/duplex.go
 new file mode 100644
-index 0000000..12264a2
+index 0000000..59460d1
 --- /dev/null
 +++ b/src/crypto/tls/internal/tls13dec/duplex.go
-@@ -0,0 +1,215 @@
+@@ -0,0 +1,224 @@
 +// Copyright 2026 The Go Authors. All rights reserved.
 +// Use of this source code is governed by a BSD-style
 +// license that can be found in the LICENSE file.
@@ -2510,12 +2525,21 @@ index 0000000..12264a2
 +		panic("tls13dec: retired or uninitialized duplex")
 +	}
 +}
++func (d *duplexEngine) absorbSeed(value []byte) {
++	d.requireLive()
++	if len(value) > maxFrame {
++		panic("tls13dec: input exceeds frame limit")
++	}
++	d.pending = frame(d.pending, []byte("seed"))
++	d.pending = frame(d.pending, value)
++	d.holdsSecret = true
++}
 +func (d *duplexEngine) Absorb(tag string, value []byte) {
 +	d.requireLive()
 +	validateAbsorb(tag, value)
 +	d.pending = frame(d.pending, []byte(tag))
 +	d.pending = frame(d.pending, value)
-+	if tag == "seed" || tag == "shs_" || tag == "psk_" && len(value) != 0 {
++	if tag == "shs_" || tag == "psk_" && len(value) != 0 {
 +		d.holdsSecret = true
 +	}
 +}
@@ -2589,7 +2613,7 @@ index 0000000..12264a2
 +
 +func (d *duplexEngine) inputFor(outputs []output, context []byte, minimum int) ([]byte, int) {
 +	d.requireLive()
-+	total := validateOutputs(outputs, minimum)
++	total := validateOutputs(outputs, minimum, false)
 +	tail := outputTail(outputs, d.ctag, context)
 +	defer clear(tail)
 +	if len(d.pending) > duplexMaxInput-len(tail) {
@@ -2681,10 +2705,10 @@ index 0000000..12264a2
 +}
 diff --git a/src/crypto/tls/internal/tls13dec/duplex_test.go b/src/crypto/tls/internal/tls13dec/duplex_test.go
 new file mode 100644
-index 0000000..8221138
+index 0000000..7dda79f
 --- /dev/null
 +++ b/src/crypto/tls/internal/tls13dec/duplex_test.go
-@@ -0,0 +1,329 @@
+@@ -0,0 +1,339 @@
 +// Copyright 2026 The Go Authors. All rights reserved.
 +// Use of this source code is governed by a BSD-style
 +// license that can be found in the LICENSE file.
@@ -2908,13 +2932,23 @@ index 0000000..8221138
 +				clone.Derive("key", nil, 1)
 +			}
 +			for _, bad := range []func(Engine){
-+				func(d Engine) { d.Absorb("bad_", nil) }, func(d Engine) { d.Absorb("seed", ptn(65536)) },
-+				func(d Engine) { d.Derive("bad", nil, 1) }, func(d Engine) { d.Derive("key", nil, 0) },
-+				func(d Engine) { d.Final("key", nil, 65536) }, func(d Engine) { d.Derive("key", ptn(65536), 1) },
++				func(d Engine) { d.Absorb("bad_", nil) },
++				func(d Engine) { d.Absorb("psk_", ptn(65536)) },
++				func(d Engine) { d.Absorb("seed", nil) },
++				func(d Engine) { d.Absorb("seed", ptn(32)) },
++				func(d Engine) { d.Derive("bad", nil, 1) },
++				func(d Engine) { d.Derive("drv", nil, SecretSize) },
++				func(d Engine) { d.Final("drv", nil, SecretSize) },
++				func(d Engine) { d.Derive("key", nil, 0) },
++				func(d Engine) { d.Final("key", nil, 65536) },
++				func(d Engine) { d.Derive("key", ptn(65536), 1) },
 +				func(d Engine) { d.DeriveN([]output{{"key", 1}}, nil) },
++				func(d Engine) { d.DeriveN([]output{{"drv", SecretSize}, {"rbk", SecretSize}}, nil) },
++				func(d Engine) { d.FinalN([]output{{"rbk", SecretSize}, {"drv", SecretSize}}, nil) },
 +				func(d Engine) { d.FinalN([]output{{"key", 1}, {"key", 1}}, nil) },
 +				func(d Engine) { d.DeriveN([]output{{"key", 65535}, {"fin", 1}}, nil) },
 +				func(d Engine) { d.RatchetN(nil) },
++				func(d Engine) { d.RatchetN([]output{{"drv", SecretSize}}) },
 +			} {
 +				d := p.initEngine(ptn(64))
 +				before := d.Clone()
