@@ -15,7 +15,6 @@ keyword:
   - dec engine
   - duplex
   - sponge
-  - cSHAKE
   - cipher suites
 
 author:
@@ -136,8 +135,8 @@ informative:
       DOI: 10.1109/EUROSP63326.2025.00054
   DMV26:
     target: https://eprint.iacr.org/2026/2801
-    title: "Parallelizable modes for duplex-based authenticated
-      encryption"
+    title: "FlightDeck-DeckBO: Parallelizable, session-supporting,
+      nonce-misuse resistant and committing authenticated encryption"
     author:
       - ins: J. Daemen
       - ins: S. Mella
@@ -232,9 +231,12 @@ extendable-output function (XOF):  the negotiated KDF governs every
 derivation, the Finished and binder MACs, and the transcript hash, so no
 SHA-2 remains in the key schedule.  The cipher suites, AEAD algorithms,
 state machine, and record layer are unchanged, and a connection without
-the extension uses HKDF as today.  Two KDFs are defined, SHAKE256 and
-the reduced-round TurboSHAKE256.  This document updates RFC 9147, RFC
-9258, RFC 9261, and RFC 9849.
+the extension uses HKDF as today.  Two KDFs are defined, SHAKE256 and the reduced-round TurboSHAKE256.  For
+connections that negotiate a KDF defined here, this document updates
+RFC 9147 (DTLS 1.3 schedule label and sequence-number key), RFC 9258
+(target KDF selection and PSK import derivation), RFC 9261 (Exported
+Authenticator hash and Finished MAC), and RFC 9849 (Encrypted Client
+Hello acceptance confirmations).
 
 --- middle
 
@@ -246,11 +248,7 @@ negotiates an XOF-based KDF for the connection.  Its key schedule runs
 on a single Keccak permutation and replaces HKDF across every
 derivation, the Finished and binder MACs, and the transcript hash.  The
 permutation is the one a deployment already carries when it uses SHA-3,
-ML-KEM, or ML-DSA.  When no KDF is negotiated, the cipher suite's hash
-names HKDF and TLS 1.3's own schedule runs, exactly as today.
-Instantiating HKDF with a SHA-3 hash would remove SHA-2 without changing
-how the schedule works.  This document changes the schedule itself, not
-the hash.
+ML-KEM, or ML-DSA.
 
 TLS 1.3 already negotiates groups, KEMs, signature schemes, PSKs, and
 AEAD algorithms.  This document extends that agility to the key schedule
@@ -268,8 +266,9 @@ connection uses:  the transcript hash, the secret and key derivations,
 the Finished and PSK binder MACs, and the Encrypted Client Hello
 acceptance computations.  It is negotiated in the schedule_profile
 extension of {{cipher-suites}}, independently of the cipher suite.  A
-connection that negotiates no KDF is a TLS 1.3 connection:  absence is
-the default, and TLS 1.3's own schedule needs no identifier of its own.
+connection that negotiates no KDF runs TLS 1.3's HKDF schedule over the
+cipher suite's hash:  absence is the default, and TLS 1.3's schedule
+needs no identifier of its own.
 
 Each KDF defined here is a profile of the XOF instantiation
 ({{xof-instantiation}}) of a doubly extendable cryptographic (dec)
@@ -291,15 +290,13 @@ slices, and {{test-vectors}} gives byte-exact values for both profiles.
 Neither KDF uses SHA-2, HMAC, or HKDF in any role, and the
 correspondence with TLS 1.3 can be audited shape by shape ({{shapes}}).
 
-The alternative is to keep TLS 1.3's HKDF schedule and give it a SHA-3
-hash.
-
-The XOF instantiation ({{xof-instantiation}}) costs fewer permutation
-calls than that alternative.  HKDF is built on HMAC, and every HMAC call
-nests two hash calls, overhead that exists only to key a hash not built
-for keying.  A keyed sponge needs no such wrapper:  it produces each
-Derive output in one squeeze, with no separate extract step between
-stages.
+Instantiating HKDF with a SHA-3 hash would remove SHA-2 without changing
+how the schedule works.  Replacing the schedule itself with the XOF
+instantiation ({{xof-instantiation}}) costs fewer permutation calls.
+HKDF is built on HMAC, and every HMAC call nests two hash calls,
+overhead that exists only to key a hash not built for keying.  A keyed
+sponge needs no such wrapper:  it produces each Derive output in one
+squeeze, with no separate extract step between stages.
 
 Over the representative handshake of {{comparison}}, the XOF
 instantiation costs 23 Keccak permutation calls against 120 for a
@@ -318,14 +315,10 @@ per-record nonce construction remain those of TLS 1.3, or of DTLS 1.3 on
 a DTLS 1.3 connection ({{dtls}}).
 
 A KDF governs only the key schedule and the transcript hash
-({{profile-governs}}).  Negotiating one does not by itself make a
-connection free of SHA-2:  certificate-based authentication is
-negotiated separately and commonly relies on SHA-2 ({{authentication}}).
-A deployment that requires a fully SHA-2-free TLS or DTLS connection
-must additionally restrict itself to SHA-2-free signature schemes and
-certificate chains, or use PSK-only authentication.  Note also that the
-cipher suite continues to name a hash, which under a KDF of this
-document governs nothing in the key schedule ({{profile-governs}}).
+({{profile-governs}}).  Certificate-based authentication is negotiated
+separately, so a SHA-2-free connection also requires SHA-2-free
+signature schemes and certificate chains, or PSK-only authentication
+({{authentication}}).
 
 ## Dec Engine {#dec-functions}
 
@@ -417,8 +410,9 @@ than framed ({{dec-interface}}).
 
 ## Transcript Hash {#transcript-hash}
 
-The transcript hash is an unkeyed 64-octet hash defined by the
-negotiated KDF ({{turboshake-profile}}, {{shake-profile}}).
+The transcript hash is a fixed-length unkeyed hash defined by the
+negotiated KDF (64 octets in both profiles of this document;
+{{turboshake-profile}}, {{shake-profile}}).
 TranscriptHash is computed over the handshake transcript as in {{Section
 4.1 of RFC9846}}:  message type and length fields are included, and
 record-layer framing is excluded.  TranscriptHash accepts any octet
@@ -466,33 +460,27 @@ consistent with {{Section 4.5.3 of RFC9846}}.
 
 # Key-Derivation Functions {#schedule-profiles}
 
-A KDF is a set of algorithms and encodings negotiated in the
-schedule_profile extension ({{cipher-suites}}), independently of the
-cipher suite.  A KDF specifies:
+A KDF specifies the complete set of key-schedule primitives and
+derivations used in place of TLS 1.3's HKDF schedule:
 
-- the instantiation of its dec engine-based key schedule and MAC
-  ({{dec-schedule}}).
-- SecretLen, the length of stage and traffic secrets.
-- FLen, the length of Finished and binder verify_data.
-- TranscriptHash(messages), the unkeyed transcript hash of
-  {{transcript-hash}}.
-- the derivation of initial and stage secrets from PSK and key-exchange
-  inputs (an extract operation, a stage accumulator, or an equivalent
-  construction).
-- the derivation of every handshake, application, exporter, and
-  resumption secret.
-- the Finished MAC and PSK binder computations.
-- record key and IV derivation.
-- traffic-secret update.
-- exporter derivation.
-- resumption PSK derivation.
-- the Encrypted Client Hello acceptance computations.
-- the domain-separation and input-framing rules its derivations use.
+- Parameters and transcript hash:  SecretLen (stage and traffic secret
+  length), FLen (Finished and binder verify_data length), and the
+  unkeyed TranscriptHash(messages) ({{transcript-hash}}).
+- Schedule and keyed derivations:  how stage secrets or accumulators are
+  derived from PSK and key-exchange inputs, and how handshake,
+  application, exporter, resumption, record-key, key-update, PSK import,
+  and Encrypted Client Hello confirmation values are derived (for the
+  KDFs of this document, via the dec engine schedule of
+  {{dec-schedule}}).
+- Authentication tags:  the Finished and PSK binder MAC computations.
+- Domain separation and framing:  the encoding and domain-separation
+  rules binding each derivation's inputs.
 
-The suite continues to select the AEAD, as in {{Section 4.2 of
-RFC9846}}.  Future specifications may define additional KDFs by
-registering a TLS KDF Identifier ({{iana-considerations}}) whose
-definition covers every computation listed above.
+The cipher suite continues to select the AEAD ({{Section 4.2.1 of
+RFC9846}} and {{Appendix B.4 of RFC9846}}).  Future specifications may
+define additional KDFs by registering a TLS KDF Identifier
+({{iana-considerations}}) whose definition covers all of the items
+above.
 
 Every derivation of a KDF MUST bind at least the following into the
 input of the underlying primitive: a protocol identifier (the KDFs of
@@ -519,8 +507,9 @@ bound.
 # KDF Selection and PSK Compatibility {#governing-profile}
 
 The negotiated KDF governs the whole key schedule of a connection, the
-role SHA-256 or SHA-384 plays in {{Section 7.1 of RFC9846}}.  Its XOF
-runs every derivation of the schedule ({{dec-schedule}}).
+role SHA-256 or SHA-384 plays in {{Section 7.1 of RFC9846}}.  Its dec
+engine instantiation runs every derivation of the schedule
+({{dec-schedule}}).
 
 A PSK binder is computed before the server selects a cipher suite, and
 verified under the KDF the PSK is bound to.  As in {{Section 4.3.11 of
@@ -625,34 +614,18 @@ hash as context, and MAC ({{mac-op}}) takes the message it
 authenticates.  Every derivation of this shape carries its context under
 the "ctx_" tag, including one whose context is itself a transcript hash.
 
-1. Early key_block ({{record-keys-generic}}) uses c_e_traffic as its
-   base secret, label "key", no context, and length Nk + Nn in a
+1. Early, handshake, and application record keys, together with the
+   handshake finished_key and next application traffic secret
+   ({{record-keys-generic}}, {{key-update-generic}}).  These apply
+   separately to each direction, with "key" producing write_key ||
+   write_iv.
+
+2. resumption_psk:  base secret resumption_secret, label "rsp", context
+   ticket_nonce, and length SecretLen in a single-output Final.
+
+3. ipsk ({{import-derivation}}):  base secret epsk, label "ipk", context
+   TranscriptHash(ImportedIdentity), and length SecretLen in a
    single-output Final.
-
-2. The FinalN that derives finished_key and key_block
-   ({{record-keys-generic}}) uses the sender's handshake traffic secret
-   as its base secret and no context.  Its outputs are finished_key with
-   label "fin" and length SecretLen, then key_block with label "key" and
-   length Nk + Nn.
-
-3. The FinalN that derives the next traffic secret and key_block
-   ({{key-update-generic}}) uses the sender's current application
-   traffic secret as its base secret and no context.  Its outputs are
-   the next traffic secret with label "upd" and length SecretLen, then
-   key_block with label "key" and length Nk + Nn.
-
-4. resumption_psk uses resumption_secret as its base secret, label
-   "rsp", context ticket_nonce, and length SecretLen in a single-output
-   Final.
-
-5. ipsk ({{import-derivation}}) uses epsk as its base secret, label
-   "ipk", context TranscriptHash(ImportedIdentity), and length SecretLen
-   in a single-output Final.  The context is the transcript-hash
-   reduction defined in {{import-derivation}}.
-
-The FinalN calls for record keys apply separately to each direction.
-"key" names the whole key_block, which contains write_key followed by
-write_iv.
 
 ## MAC {#mac-op}
 
@@ -666,12 +639,11 @@ message as its context:
 MAC(key, message, L) = Final(Init(key), "mac", message, L)
 ~~~~
 
-Every MAC of this document takes a 64-octet key and a 64-octet
-transcript hash as its message.  In the XOF instantiation, its input to
-DF ({{xof-instantiation}}) is these 167 octets, with the key and the
-message each starting on an 8-octet boundary ({{labels}}).  The listing
-is the TLS 1.3 layout.  A DTLS 1.3 connection substitutes "dtls13" for
-"tls13 ", with the same lengths and offsets ({{dtls}}):
+In both profiles of this document, every MAC takes a 64-octet key and a
+64-octet transcript hash.  In the XOF instantiation
+({{xof-instantiation}}), its 167-octet input to DF places both key and
+message on 8-octet boundaries ({{labels}}), with "dtls13" replacing
+"tls13 " on DTLS 1.3 connections ({{dtls}}):
 
 ~~~~
 offset
@@ -695,10 +667,6 @@ it is keyed by a dedicated key that keys nothing else
 and server Finished values are computed the same way, each over a
 different key and a different message.  L never exceeds 65535 octets
 ({{schedule-profiles}}).
-
-In the XOF instantiation, MAC uses only DF, so it needs no primitive
-beyond the SHAKE256 {{FIPS202}} or TurboSHAKE256 {{RFC9861}} that
-computes every other derivation and the transcript hash.
 
 ## Record Keys {#record-keys-generic}
 
@@ -746,7 +714,8 @@ the next traffic secret exists from the start of its predecessor's
 epoch.  The next generation's record keys are derived only when its
 epoch starts.
 
-SecretLen is 64, so the secret and key_block start on 64-bit boundaries,
+When SecretLen is a multiple of 8 (64 in both profiles of this
+document), the secret and key_block start on 64-bit boundaries,
 and the IV does too when Nk is a multiple of 8.  Each descriptor's
 length is bound into the input.  The split is unambiguous:  Nk and Nn
 are fixed by the suite, and their sum is bound into the derivation as
@@ -843,19 +812,14 @@ a PSK the Ratchet carries no binder_key.
 
 finished_key is derived under "fin" for both a Finished and a binder,
 and the two are already separated one step up by their base secret, a
-traffic secret against binder_key.  Both finished_key and binder_key are
-64 octets, the length of every stage and traffic secret in both profiles
-(SecretLen, {{turboshake-profile}}, {{shake-profile}}), matching TLS
-1.3's use of Hash.length for the same intermediates.  Binder
-verification follows {{governing-profile}}.
+traffic secret against binder_key.  Both finished_key and binder_key are SecretLen octets (64 octets in both
+profiles; {{turboshake-profile}}, {{shake-profile}}), matching TLS 1.3's
+use of Hash.length for the same intermediates.  Binder verification
+follows {{governing-profile}}.
 
 {{comparison}} counts every finished_key and binder_key derivation of a
 representative full handshake against the corresponding TLS 1.3
 HKDF-Expand-Label calls.
-
-Each finished_key is a dedicated MAC key, and a handshake Finished MAC
-key shares its base secret, the sender's handshake traffic secret, with
-that sender's record keys ({{record-keys-generic}}).
 
 Binders are computed before the ServerHello.  The early trunk binds no
 cipher suite, so the client can obtain binder_key at ClientHello time
@@ -1092,10 +1056,6 @@ schedule_label:
   HKDF-Expand-Label, "tls13 " in {{Section 7.1 of RFC9846}} and "dtls13"
   in {{Section 5.9 of RFC9147}}.
 
-dec engine:
-: A doubly-extendable cryptographic (dec) stateful object, whose input
-  is a sequence of strings, and whose output is a hash of that input.
-
 stage:
 : One of the three phases of the schedule:  early (keyed by the PSK),
   handshake (adds the key-exchange secrets), and application.  Stages
@@ -1305,19 +1265,17 @@ offset 56.
 It does not hold after a value whose length is not a multiple of 8.  A
 P-521 shared secret is 66 octets, so the transcript checkpoint after it
 starts at offset 162, and an external PSK has arbitrary length, so the
-context of its import derivation may be unaligned.  In the exporter
-({{exporters-generic}}), the raw label in the first Final and the
-context hash in the second each start at offset 88:  8 octets for
-frame(schedule_label), 72 for the tagged seed, and 8 for frame("ctx_")
-and the context's length.
+context of its import derivation may be unaligned.  In both exporter Finals ({{exporters-generic}}), the context starts at
+offset 88 (8 octets for frame(schedule_label), 72 for the tagged seed,
+and 8 for frame("ctx_") and its length).
 
 Every derivation label is 3 octets, and every one is registered in the
 TLS XOF Key Schedule Labels registry ({{iana-labels}}), which keeps
 labels distinct.  The tags and schedule_label are fixed by this document
-and are not registered.  In single-output Derive a label is the last
-item before the output length, so its length does not bear on alignment.
-A short label keeps the tail of a Derive at 15 octets.  In DeriveN each
-label precedes its own output-length field.  The "outs" marker and
+and are not registered.  In single-output Derive or Final, a label is
+the last item before the output length, so its length does not bear on
+alignment and the tail occupies 15 octets.  In DeriveN or FinalN, each
+label precedes its own output-length field:  the "outs" marker and
 framed count occupy 10 octets, followed by k 15-octet descriptors, for a
 tail of 10 + 15*k octets.  Labels and tags are absorbed as they are.
 Apart from handshake transcript hashes, the only inputs reduced by
@@ -1448,17 +1406,14 @@ separate call.
 
 ## Key Schedule {#key-schedule}
 
-The schedule has three stages separated by two stage boundaries.  A
-key-update generation is a derivation of the retained traffic secret
-({{key-update-generic}}), not a further ratchet.  In the XOF
-instantiation, stage trunks and stage secrets bind no cipher suite
-value, matching the TLS 1.3 extracts they replace.  No leaf derivation
-binds one directly either.  A client offering several cipher suites
-under one KDF computes one schedule.  Only record-key derivations depend
-directly on the suite, through Nk and Nn ({{record-keys-generic}}).
-Every derivation frames schedule_label at Init ({{dec-interface}}).
-{{xof-instantiation}} defines how the two XOF profiles instantiate the
-operations this listing uses.
+The schedule has three stages separated by two stage boundaries;
+key-update generations are retained-secret derivations
+({{key-update-generic}}), not ratchets.  Stage trunks bind no cipher
+suite value, so a client offering several cipher suites under one KDF
+runs one schedule until record keys depend on Nk and Nn
+({{record-keys-generic}}).  Every engine frames schedule_label at Init
+({{dec-interface}}).  {{xof-instantiation}} defines how the two XOF
+profiles instantiate these operations.
 
 ~~~~
 E = Init()
@@ -1491,18 +1446,13 @@ resumption_secret = Final(T, "rss", TH_CF)
 # T destroyed
 ~~~~
 
-With a PSK, both peers MUST use the Ratchet that carries binder_key to
-obtain H.  Without a PSK, the early FinalN is omitted and H =
-Ratchet(E).  The handshake boundary always uses Ratchet(H).  The FinalN
-on E0, a Clone of E taken before the Ratchet, derives c_e_traffic and
-early_exporter_secret for 0-RTT.  At the early-to-handshake boundary, E
-is destroyed after H is obtained, and E0 after its FinalN or as soon as
-the handshake rules 0-RTT out.  The handshake boundary destroys H after
-T is obtained.  A PSK-only handshake omits the Absorb into H.
-
-binder_label is selected as specified in {{finished-and-binder-mac}}.
-The early traffic and exporter FinalN uses TH_CH even if only one of its
-outputs is needed.
+With a PSK, both peers MUST obtain H via the carrying Ratchet for
+binder_key (with binder_label selected per {{finished-and-binder-mac}});
+without a PSK, the early FinalN is omitted and H = Ratchet(E).  A
+PSK-only handshake omits Absorb(H, "shs_", ...).  When 0-RTT is
+possible, E0 is cloned before E's Ratchet, uses TH_CH even if only one
+output is needed, and is destroyed after its FinalN or as soon as 0-RTT
+is ruled out ({{erasure-boundaries}}).
 
 When the negotiated group is a concatenation-based hybrid or other
 multi-component key exchange whose specification defines its shared
@@ -1526,8 +1476,9 @@ frame("")     = 0x0000
 ~~~~
 
 This is unambiguous because a PSK of this document is never zero-length:
-an imported or resumption PSK is 64 octets ({{psk-importer}}), and an
-endpoint MUST NOT use an empty raw external PSK.  Without a PSK, the
+an imported or resumption PSK is SecretLen octets (64 in both profiles;
+{{psk-importer}}), and an endpoint MUST NOT use an empty raw external
+PSK.  Without a PSK, the
 early stage carries no leaves and its dec accumulator holds only known
 constants, as TLS 1.3's Early Secret is the extract of two known
 constants.  The stage exists for uniformity across handshake modes, and
@@ -1559,13 +1510,14 @@ the derivation graph maps onto the TLS 1.3 graph ({{derivation-graph}}).
 # The XOF Instantiation {#xof-instantiation}
 
 The XOF instantiation implements {{dec-interface}} with one XOF call per
-Derive or DeriveN.  Its two profiles differ only in their XOF and
-underlying permutation ({{turboshake-profile}}, {{shake-profile}}).
-They frame the same schedule_label and are separated by their XOF, not
-by that label.  {{domain-separation}} covers separation across schedule
-paths and from TranscriptHash; separation from unrelated protocols
-sharing SHAKE256 or TurboSHAKE256 relies on the framed schedule_label
-prefix remaining disjoint from those protocols' own domain separation.
+Derive, DeriveN, Final, FinalN, or Ratchet.  Its two profiles differ
+only in their XOF and underlying permutation ({{turboshake-profile}},
+{{shake-profile}}).  They frame the same schedule_label and are
+separated by their XOF, not by that label.  {{domain-separation}} covers
+separation across schedule paths and from TranscriptHash; separation
+from unrelated protocols sharing SHAKE256 or TurboSHAKE256 relies on the
+framed schedule_label prefix remaining disjoint from those protocols'
+own domain separation.
 
 Init and Absorb build the framed sequence of {{dec-interface}}.  The
 profile's DF(S, L) is its XOF over that sequence and returns L octets
@@ -1624,9 +1576,14 @@ of Cyclist or STROBE ({{XOODYAK}}, {{STROBE}}), which returns nothing.
 The one-wayness of the boundary is conditional as described in
 {{erasure-boundaries}}.
 
-No input is absorbed after squeezing.  Incremental absorption, cloning
-of an unfinalized state, and one-shot squeeze suffice with {{RFC9861}}
-or {{FIPS202}}.  {{comparison}} gives the costs of this instantiation.
+Both profiles require only incremental absorption, cloning of an
+unfinalized state, and a one-shot squeeze with the output length known
+up front.  No absorb-after-squeeze occurs, so no access below the
+standard {{RFC9861}} or {{FIPS202}} XOF interface is required (cloning
+before squeezing corresponds to incremental input to separate
+invocations, as {{Section 2.1 of RFC9861}} notes, matching how TLS
+stacks already checkpoint SHA-2 transcript hashes).  {{comparison}}
+gives the costs of this instantiation.
 
 ## The TLS13_TURBOSHAKE256 Profile {#turboshake-profile}
 
@@ -1670,29 +1627,14 @@ argument of {{erasure-boundaries}} relies on, and the 64-octet secret,
 transcript-hash, and Finished and binder MAC lengths are set to match
 it.
 
-#### Required API Surface
-
-The required API surface is incremental absorption, cloning of an
-unfinalized state, and one-shot squeeze with the output length known up
-front.  Cloning before any output is incremental input to two separate
-invocations, which Section 2.1 of {{RFC9861}} permits.  No
-absorb-after-squeeze occurs in this instantiation, so no access below
-the TurboSHAKE interface is required.  The clone discipline is the same
-one TLS stacks already apply to SHA-2 transcript-hash checkpoints.
-
 ## The TLS13_SHAKE256 Profile {#shake-profile}
 
-The TLS13_SHAKE256 profile instantiates the dec engine-based key
-schedule of {{dec-schedule}} with plain SHAKE256 {{FIPS202}}, built on
-the 24-round Keccak-f\[1600\] permutation, in place of TurboSHAKE256's
-Keccak-p\[1600,12\].  This profile mirrors the TLS13_TURBOSHAKE256
-profile's framing exactly:  domain separation comes from the same
-framed-prefix mechanism the TurboSHAKE profile uses, an absorbed
-frame(schedule_label) at Init ({{dec-interface}}), not from cSHAKE's
-function-name and customization-string inputs.  The two profiles' dec
-engines therefore differ only in the underlying permutation, so
-derivation ({{expand-op}}) and the MAC construction ({{mac-op}}) are
-shared by both profiles.
+TLS13_SHAKE256 replaces TurboSHAKE256's 12-round Keccak-p\[1600,12\]
+with plain SHAKE256 {{FIPS202}} over the 24-round Keccak-f\[1600\]
+permutation, keeping the exact same framing, derivation ({{expand-op}}),
+and MAC ({{mac-op}}) constructions.  Domain separation comes from the
+absorbed frame(schedule_label) at Init ({{dec-interface}}), not from
+cSHAKE's function-name or customization-string inputs.
 
 The profile parameters, SecretLen and FLen, are 64 octets as in
 {{turboshake-profile}}.
@@ -1710,26 +1652,11 @@ SHAKE256(X, L) is the function of {{FIPS202}} with X the main input and
 L the output length in bits, and 8 * L converts this document's
 octet-oriented L to the bit-oriented L argument of SHAKE256.
 
-SHAKE256 takes no function-name or customization-string input.  This
-profile's domain separation comes from seq(S) beginning with
-frame(schedule_label), as {{shake-profile}} describes
-({{dec-interface}}).
-
 The transcript hash of {{transcript-hash}} is instantiated with the same
 function: TranscriptHash(x) = SHAKE256("tls13 hash" || x, 512).
 
-SHAKE256 uses the Keccak-f\[1600\] permutation as a sponge with the same
-136-octet rate and 512-bit capacity as TurboSHAKE256
-({{turboshake-instantiation}}).  The capacity is what the erasure
-argument of {{erasure-boundaries}} relies on, and the 64-octet secret,
-transcript-hash, and Finished and binder MAC lengths match it in both
-profiles.
-
-#### Required API Surface
-
-The required API surface is that of {{turboshake-instantiation}}:  no
-absorb-after-squeeze occurs, so no access below the SHAKE256 interface
-is required.
+SHAKE256 uses Keccak-f\[1600\] with the same 136-octet rate and 512-bit
+capacity as TurboSHAKE256 ({{turboshake-instantiation}}).
 
 # PSK Importer {#psk-importer}
 
@@ -2213,9 +2140,9 @@ component is absorbed as its own framed input ({{key-schedule}},
 before it is.  Every leaf that depends on the shared secret binds a
 transcript checkpoint (TH_SH, TH_SF, or TH_CF) covering all key shares
 and any KEM ciphertexts, the binding that {{BINDEL}}, Section 3.2, adds
-to a dual PRF of the component secrets.  The uncompromised component's
-secrecy rests on its own key-exchange assumption, and the chaining
-analysis remains open ({{open-analysis}}).
+to a dual PRF of the component secrets.  Secrecy from the uncompromised component still depends on its underlying
+KEM or group assumption and the open chaining analysis in
+{{open-analysis}}.
 
 ## Cryptographic Analysis {#cryptographic-analysis}
 
@@ -2606,12 +2533,11 @@ early data:  the case both {{Section 7.1 of RFC9846}} and
 a NewSessionTicket, a KeyUpdate, or a TLS-Exporter request, are not
 counted.  Counts are per endpoint.
 
-A dec engine invocation is one Derive, DeriveN, Final, FinalN, MAC, or
-Ratchet call, each of which makes one DF call ({{xof-instantiation}}).
-A TLS 1.3 invocation is one HKDF-Extract, HKDF-Expand-Label, or HMAC
-call.  Absorb builds an input sequence rather than invoking the
-primitive and is not separately counted, matching how {{shapes}} already
-accounts for dec engine operations.  Transcript-hash computations are
+Each table entry counts one DF call ({{xof-instantiation}}) on the left
+against one HKDF-Extract, HKDF-Expand-Label, or HMAC call on the right.
+Absorb builds an input sequence rather than invoking the primitive and
+is not separately counted, matching how {{shapes}} already accounts for
+dec engine operations.  Transcript-hash computations are
 excluded from both columns:  both schedules compute the same checkpoints
 over the same messages.
 
@@ -2646,12 +2572,8 @@ over the same messages.
 {: #invocation-count-table title="Invocation Count for One Full
 Handshake"}
 
-A value marked "0 (shared)" shares a call counted on another row:  the
-"derived" salt with binder_key, early_exporter_secret with
-client_early_traffic_secret, server_handshake_traffic_secret and
-server_application_traffic_secret_0 with their client counterparts,
-exporter_secret with client_application_traffic_secret_0, and each
-finished_key with its sender's handshake traffic key + iv.
+Rows marked "0 (shared)" are additional slices of a multi-output
+DeriveN, FinalN, or carrying Ratchet call already counted above.
 
 ## Permutation Count {#permutation-count}
 
@@ -2684,12 +2606,11 @@ descriptor lengths, including the "drv" descriptor a Ratchet adds.  The
 s_ap_traffic, and exporter_secret therefore needs one extra squeeze
 block.
 
-A DeriveN call absorbs its checkpoint once for all its slices.  The
-siblings that shared a context in the single-output baseline are now
-slices of that one call.  Summing the standalone cost floor(n / 136) + 1
-+ ceil(L / 136) - 1 for each of the 15 calls gives 23 permutations.
-Sharing absorption between calls does not change this total for the
-stated workload.
+A DeriveN call absorbs its checkpoint once across all its slices;
+summing the per-call cost above over the 15 calls of
+{{invocation-count}} gives 23 permutations, and sharing pre-tail
+absorption between calls does not change that total for the stated
+workload.
 
 Each HKDF-Extract, and each HKDF-Expand-Label of at most 32 octets, is
 one HMAC-SHA3-256, and one HMAC-SHA3-256 is four permutation calls:  two
@@ -2701,11 +2622,9 @@ second.
 
 This appendix is non-normative.
 
-Both profiles need the same three capabilities of an XOF:  incremental
-absorption, cloning of a state that has not produced output, and a
-squeeze of a length known before the squeeze begins.  Each profile's
-concrete parameters are in {{turboshake-instantiation}} and
-{{shake-instantiation}}.
+Both XOF profiles require only the standard XOF API surface of
+{{xof-instantiation}}, with concrete parameters in
+{{turboshake-instantiation}} and {{shake-instantiation}}.
 
 Each handshake and application leaf absorbs its transcript checkpoint,
 TH_SH, TH_SF, or TH_CF, as its context ({{key-schedule}}), the same
@@ -2728,14 +2647,12 @@ cipher suite ({{key-schedule}}), so it is shared across every suite
 offered.  The suite-dependent lengths are described in
 {{record-keys-generic}} and {{dtls}}.
 
-A binder finished_key uses standalone Final under binder_key.  A
-handshake finished_key is the "fin" output of the FinalN over its
-traffic secret that also derives the record keys.  Post-handshake
-authentication uses standalone Final under the current application
-secret ({{finished-and-binder-mac}}).  Sharing the label "fin" does not
-make these derivations interchangeable.  An implementation that feeds a
-binder's MAC key from the Finished path's base secret produces a wrong
-binder that no Finished-path test vector detects.
+Although PSK binders, handshake Finished messages, and post-handshake
+Finished messages all use the label "fin", they differ in base secret
+and call shape (standalone Final vs. record-key FinalN;
+{{finished-and-binder-mac}}).  An implementation that feeds a binder's
+MAC key from the Finished path's base secret produces a wrong binder
+that no Finished-path test vector detects.
 
 A DeriveN or FinalN implementation knows the whole descriptor list
 before it squeezes.  It can distribute slices directly to their
@@ -2768,7 +2685,7 @@ That is the part most likely to move.
 
 The initial secrets and main-handshake checkpoints below are
 TranscriptHash of short ASCII strings, so the inputs are reproducible
-from this document and the same values serve as TranscriptHash vectors:
+from this document and the same values are TranscriptHash vectors:
 
 ~~~~
 PSK           = TranscriptHash("psk")
@@ -3496,9 +3413,8 @@ Each operation runs the pending input through the underlying calls it
 needs, as {{duplex-ops-table}} lists, and consumes it.  The engine
 continues from the state its last block left.  Counter blocks run on
 clones of that state and leave it unchanged.  An operation with outputs
-releases a prefix of its output stream, and {{duplex-state-figure}}
-shows the state after such a call.  Its outer part is octets 0 to 127,
-and its inner part is the trailer position and the capacity.
+releases a prefix of its output stream ({{duplex-state-figure}}, where
+octets 128 to 199 form the inner part).
 
 ~~~ aasvg
 +-----------------------------------+----------+-----------+
@@ -3601,18 +3517,14 @@ the sum of the standalone costs.
 | Hybrid with a PSK and 0-RTT | 23 | 24 |
 {: #duplex-count-table title="Keccak-p[1600,12] Calls per Handshake"}
 
-Continuing the state saves the XOF instantiation's plain Ratchet calls
-and its re-absorbed residues, which lengthen the calls after them.  In
-these workloads, the retained-secret derivations ({{expand-op}}) cost
-the same in both.  The Ratchet calls add one permutation at the binder
-Ratchet, whose release call is the first of its two, and two at the
-handshake Ratchet.  For these workloads, the duplex instantiation
-therefore costs the same as the XOF instantiation with a PSK and a
-single shared secret.  In them, it saves two permutations without a PSK
-and one with a hybrid key exchange.
-
-The other cost is FlightDeck's keyless form, which {{DMV26}} describes
-only in its closing paragraph.
+Continuing the state avoids the XOF instantiation's plain Ratchet
+squeeze and re-absorbed residues, while retained-secret derivations
+({{expand-op}}) cost the same in both.  For secret-bearing engines,
+those savings are offset by the closing call at the binder Ratchet (one
+extra permutation, since the release call is its first) and the two-call
+handshake Ratchet.  Using FlightDeck in its keyless overwrite-duplex
+form (noted only briefly in {{DMV26}}) also lacks a dedicated security
+proof matching the keyed mode.
 
 ## Test Vectors {#duplex-vectors}
 
