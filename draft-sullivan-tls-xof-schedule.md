@@ -412,7 +412,8 @@ frame(x):
 An empty value contributes frame("") wherever it is framed, encoding as
 the two octets 0x0000 with no payload octets.  An absent input omits its
 framed items entirely.  Omitting an input is not the same as framing an
-empty value.
+empty value.  An empty context in a derivation call is omitted rather
+than framed ({{dec-interface}}).
 
 ## Transcript Hash {#transcript-hash}
 
@@ -608,11 +609,9 @@ registry ({{iana-labels}}), whose initial contents are the labels of
 {{labels}}, context is an octet string, and L is the output length in
 octets.  Every item is length-framed by the dec engine
 ({{domain-separation}}).  FinalN binds the ordered labels and lengths
-and returns the corresponding output tuple.  An empty context is omitted
-rather than framed as an empty value, and omission is its canonical
-encoding.  It differs from an explicitly framed empty value, because
-after an omitted context the next item is the label or "outs", not
-frame("ctx_").  L never exceeds 65535 octets ({{schedule-profiles}}).
+and returns the corresponding output tuple.  As specified in
+{{dec-interface}}, an empty context is omitted rather than framed, and
+L never exceeds 65535 octets ({{schedule-profiles}}).
 Such a Final is the analogue of TLS 1.3's HKDF-Expand-Label, and
 {{labels}} gives the label each of its labels replaces in TLS 1.3 or
 DTLS 1.3.
@@ -1113,43 +1112,62 @@ T = Ratchet(H)
 (H, o_1, ..., o_k) = Ratchet(E, [(label_1, L_1), ...])
 ~~~~
 
-Init starts a dec engine by framing schedule_label.  An optional seed is
-then absorbed under "seed".  Absorb feeds one tagged input into the
-running engine as frame(tag) || frame(value).  That is the role
-HKDF-Extract's mixing step plays in TLS 1.3.
+Init() starts a stage trunk (ctag = "th__") by framing schedule_label.
+Init(seed) starts a retained-secret engine (ctag = "ctx_") by framing
+schedule_label and then absorbing seed under "seed" as frame("seed") ||
+frame(seed); Init(seed) MUST reject a seed longer than 65535 octets.
+Absorb feeds one tagged input into the running engine as frame(tag) ||
+frame(value), filling the mixing role of HKDF-Extract in TLS 1.3.
+Absorb accepts only the four tags "psk_", "shs_", "th__", and "ctx_".
+The tag "seed" is reserved for Init(seed) and XOF-instantiation internal
+Ratchet seeding; Absorb MUST reject "seed", any other tag (including
+"out_" and "outs"), or a value longer than 65535 octets, leaving the
+engine unchanged.  This document's schedule passes only "psk_" and
+"shs_" to Absorb, using "th__" and "ctx_" exclusively for derivation
+contexts so that Absorb inputs and context framing do not collide.
 
 Derive produces one output and DeriveN an ordered tuple.  Each continues
 the engine, so Absorb and Derive calls may follow it.  Final and FinalN
 have the same arguments, framing, and output lengths as Derive and
 DeriveN, respectively, but end the engine, and any later operation on
-it, Clone included, fails.  Clone copies the engine for an independent
-branch.
+it, Clone included, fails.  Clone copies the engine (including its ctag)
+for an independent branch.
 
-The engine being derived from fixes ctag:  a live stage trunk, or a
-Clone of one, takes "th__", whose context is a transcript checkpoint,
-and an engine seeded from a retained secret takes "ctx_", whose context
-is that derivation's expansion context.  A call with no context frames
-neither.  The context precedes the output tail ({{labels}}), the reverse
-of TLS 1.3's HkdfLabel order.  The framing is injective either way.
+Each engine fixes its context tag ctag at creation.  A stage trunk
+created by Init() or returned by Ratchet, and any Clone of one, takes
+ctag = "th__", whose context is a transcript checkpoint.  A
+retained-secret engine created by Init(seed), and any Clone of one,
+takes ctag = "ctx_", whose context is an expansion context.  An absent
+or empty context ("") omits frame(ctag) || frame(context) entirely.
+Omission is the canonical encoding of an empty context, distinct from an
+explicitly framed empty value because the next item is then the label or
+"outs" rather than frame(ctag).  The context precedes the output tail
+({{labels}}), the reverse of TLS 1.3's HkdfLabel order.  The framing is
+injective either way.
 
 Derive and Final fill HKDF-Expand-Label's role.  At a stage leaf, a
 Derive stands in for TLS 1.3's Derive-Secret(secret, label, Messages),
-with the engine in place of the secret.  A value keyed by a retained
-secret is a Final or FinalN over an engine seeded with that secret
-({{expand-op}}).  Derive and Final output SecretLen octets when L is
-omitted.  A call that fixes its own length passes L explicitly (the
-early key_block, sn_key, exporters, the ECH confirmation, MAC).  When
-context is omitted, L is the third argument.  Output lengths range from
-1 to 65535 octets.
+with the engine in place of the secret.  Retained-secret derivations use
+Final or FinalN over Init(secret) ({{expand-op}}).  Derive and Final
+output SecretLen octets when L is omitted.  A call that fixes its own
+length passes L explicitly (the early key_block, sn_key, exporters, the
+ECH confirmation, MAC).  When context is omitted, L is the third
+argument.  Output lengths range from 1 to 65535 octets.
 
-DeriveN and FinalN use the same context rules.  Every descriptor label
-MUST be registered, and labels within a descriptor list MUST be
-distinct.  DeriveN and FinalN MUST reject k outside 2..65535, any L_i
-outside 1..65535, or a sum above 65535.  Lengths and their sum are
-checked before conversion to uint16, without wraparound.  A rejected
-call leaves the engine unchanged.  The count, labels, order, and each
-length are bound before output is produced.  The total is determined by
-the length list.  Binding only that total would not bind the partition.
+The label "drv" is reserved for XOF-instantiation internal ratchet
+residues ({{xof-instantiation}}) and MUST be rejected as a caller label
+in Derive, Final, DeriveN, FinalN, and carrying Ratchet.  Single-output
+Derive and Final MUST reject an unregistered label, the reserved label
+"drv", an output length L outside 1..65535, or a context longer than
+65535 octets.  DeriveN and FinalN use the same context rules and MUST
+reject k outside 2..65535, any unregistered label, the reserved label
+"drv", duplicate labels within the descriptor list, any L_i outside
+1..65535, a sum above 65535, or a context longer than 65535 octets.
+Lengths and their sum are checked before conversion to uint16, without
+wraparound.  Any rejected call leaves the engine unchanged.  For DeriveN
+and FinalN, the count, labels, order, and each length are bound before
+output is produced.  The total is determined by the length list; binding
+only that total would not bind the partition.
 
 DeriveN and FinalN are restricted to the fixed derivations of this
 document.  A caller MUST NOT omit, reorder, append, or resize
@@ -1157,14 +1175,20 @@ descriptors according to which outputs it currently needs.  Each
 derivation fixes the context and parent engine as well as the
 descriptors.  Other protocols use Final under {{companion-mechanisms}}.
 
-Ratchet ends a stage and returns the next stage's engine, optionally
-with the old stage's last outputs.  Neither form takes a context.  The
-form carrying outputs takes one or more descriptors, subject to the same
-label, length, and fixed-list rules as DeriveN.  The next engine depends
-on all those descriptors.  Any stage input, such as the asymmetric
-shared secret, is a later Absorb into the new engine.  The old engine is
-retired, and any later operation on it fails.  {{key-schedule}}
-specifies which form each boundary uses.
+Ratchet ends a stage and returns the next stage's trunk (with ctag =
+"th__"), optionally with the old stage's last outputs.  Neither form
+takes a context.  The carrying form takes k >= 1 descriptors, unlike
+DeriveN which requires k >= 2.  Each descriptor MUST carry a distinct
+registered label other than "drv" and a length in 1..65535, with total
+length at most 65535.  The descriptor list is fixed by this document
+under the same non-subsetting rule as DeriveN.  An instantiation MAY
+enforce tighter upper bounds on k or total output length when it appends
+internal outputs (see {{xof-instantiation}}).  A rejected Ratchet leaves
+the engine unchanged.  The next trunk depends on all supplied
+descriptors.  Any stage input, such as the asymmetric shared secret, is
+a later Absorb into the new engine.  The old engine is retired, and any
+later operation on it fails.  {{key-schedule}} specifies which form each
+boundary uses.
 
 ### Guarantees and Program Rules
 
@@ -1309,7 +1333,7 @@ and "hca", the label of {{RFC9849}}, and for "snk", the label of
 | "ebk" | binder_key, non-imported external PSK | "ext binder" |
 | "ibk" | binder_key, imported PSK | "imp binder" ({{Section 5.2 of RFC9258}}) |
 | "rbk" | binder_key, resumption PSK | "res binder" |
-| "drv" | a ratchet residue | "derived" |
+| "drv" | ratchet residue (XOF-internal, reserved) | "derived" |
 | "cht" | c_hs_traffic | "c hs traffic" |
 | "sht" | s_hs_traffic | "s hs traffic" |
 | "cat" | c_ap_traffic | "c ap traffic" |
@@ -1519,23 +1543,36 @@ that share it branch after one absorption.
 Final is Derive as the engine's last call, and FinalN is DeriveN as its
 last call, with the same outputs.  Clone copies the unfinalized state.
 
-A plain Ratchet derives a SecretLen-octet residue under "drv" over
-everything the engine has absorbed and starts the next engine with
-Init(residue):
+A plain Ratchet internally derives a SecretLen-octet residue using the
+reserved label "drv" (which external callers cannot pass,
+{{dec-interface}}) over everything the engine has absorbed, retires the
+old engine, and returns a fresh stage trunk (ctag = "th__") initialized
+with D's schedule_label followed by frame("seed") || frame(residue):
 
 ~~~~
 Ratchet(D):
-    residue = Derive(D, "drv")
-    return Init(residue)
+    residue = internal_Derive(D, "drv")
+    D_next  = stage_trunk_seeded(D.schedule_label, residue)
+              # framed prefix: frame(schedule_label)
+              #                || frame("seed") || frame(residue)
+              # context tag:   ctag = "th__" (stage trunk)
+    retire(D)
+    return D_next
 ~~~~
 
-A Ratchet carrying outputs appends ("drv", SecretLen) to their ordered
-descriptor list and makes one DeriveN call with no context, and that
-augmented list obeys DeriveN's rules.  It returns the engine
-Init(residue) followed by the requested outputs.  The residue is the
-last output, retained internally to seed the new engine and then
-discarded.  At the early boundary the next engine therefore depends on
-the binder label.
+A Ratchet carrying k >= 1 caller descriptors appends ("drv", SecretLen)
+to that ordered list and executes one internal DeriveN call with no
+context.  Because the augmented list must satisfy DeriveN's bounds
+(count in 2..65535, total length at most 65535), carrying Ratchet
+accepts at most k <= 65534 caller descriptors whose lengths sum to at
+most 65535 - SecretLen, and rejects any invalid call without modifying
+D.  It retires D and returns D_next (with ctag = "th__", seeded with the
+final "drv" residue slice as above) followed by the requested outputs,
+discarding the residue once D_next is initialized.  Unlike Init(seed),
+which creates a retained-secret engine with ctag = "ctx_", Ratchet
+always returns a stage trunk with ctag = "th__", so later Derive and
+DeriveN calls frame TH_SH, TH_SF, and TH_CF under "th__".  At the early
+boundary, H therefore depends on binder_label.
 
 The residue is the analogue of TLS 1.3's unnamed "derived" salt and
 never leaves the schedule.  The old engine is destroyed at the stage
