@@ -112,7 +112,7 @@ func (d *Duplex) requireLive() {
 func (d *Duplex) Absorb(tag string, value []byte) {
 	d.requireLive()
 	switch tag {
-	case "psk_", "shs_", "th__", "ctx_":
+	case "psk_", "shs_":
 	default:
 		panic("duplex: invalid Absorb tag")
 	}

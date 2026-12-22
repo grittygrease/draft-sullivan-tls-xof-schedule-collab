@@ -44,7 +44,7 @@ E_RATCHET = 6               # a Ratchet's absorb-only and closing calls
 E_RELEASE = 9               # a Ratchet's release call
 
 TRACE_FORMAT = "tls-xof-duplex-trace-1"
-VALID_TAGS = (b"psk_", b"shs_", b"th__", b"ctx_")
+VALID_TAGS = (b"psk_", b"shs_")
 
 
 def cat(d, p):

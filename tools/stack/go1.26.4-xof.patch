@@ -2615,7 +2615,7 @@ index 0000000..7aadc0b
 +}
 +func validateAbsorb(tag string, value []byte) {
 +	switch tag {
-+	case "psk_", "shs_", "th__", "ctx_":
++	case "psk_", "shs_":
 +	default:
 +		panic("tls13dec: invalid Absorb tag")
 +	}

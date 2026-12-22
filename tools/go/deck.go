@@ -184,7 +184,7 @@ func (p *Profile) FromSecretDTLS(secret []byte) *Deck {
 func (d *Deck) Absorb(tag string, v []byte) {
 	d.requireLive()
 	switch tag {
-	case "psk_", "shs_", "th__", "ctx_":
+	case "psk_", "shs_":
 	default:
 		panic("tls13deck: invalid Absorb tag")
 	}
