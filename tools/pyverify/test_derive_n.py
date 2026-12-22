@@ -6,6 +6,18 @@ import verify as v
 
 
 class DeriveNTests(unittest.TestCase):
+    def test_absorb_rejects_internal_tags(self):
+        for p in (v.SHAKE256, v.TURBOSHAKE256):
+            for seed in (None, b"secret"):
+                for tag in (b"th__", b"ctx_", b"seed"):
+                    with self.subTest(profile=p.name, seed=seed, tag=tag):
+                        d = p.init() if seed is None else p.from_secret(seed)
+                        d.absorb(b"psk_", b"")
+                        before = dict(d.state)
+                        with self.assertRaisesRegex(ValueError, "invalid Absorb tag"):
+                            d.absorb(tag, b"input")
+                        self.assertEqual(d.state, before)
+
     def test_handshake_counts(self):
         """Execute the Invocation Count / Permutation-Counting Method workload.
 
@@ -149,8 +161,9 @@ class DeriveNTests(unittest.TestCase):
             d = v.init(b"s" * 64)
             absent = v.derive(p, d, b"fin")
             self.assertEqual(absent, v.derive(p, d, b"fin", b""))
-            explicit = v.absorb(d, b"ctx_", b"")
-            self.assertNotEqual(absent, v.derive(p, explicit, b"fin"))
+            explicit = (d["input"] + v.frame(b"ctx_") + v.frame(b"")
+                        + v.single_tail(b"fin", v.SECRET_LEN))
+            self.assertNotEqual(absent, p.df(explicit, v.SECRET_LEN))
 
 
 if __name__ == "__main__":

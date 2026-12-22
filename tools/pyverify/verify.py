@@ -198,7 +198,7 @@ def clone(d):
 
 def absorb(d, tag, v):
     seq = _sequence(d)
-    if tag not in (b"psk_", b"shs_", b"th__", b"ctx_"):
+    if tag not in (b"psk_", b"shs_"):
         raise ValueError("invalid Absorb tag")
     d["input"] = seq + frame(tag) + frame(v)
     return d

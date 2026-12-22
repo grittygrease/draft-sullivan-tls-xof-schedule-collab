@@ -6,6 +6,23 @@ import (
 	"testing"
 )
 
+func TestDeckAbsorbRejectsInternalTags(t *testing.T) {
+	for _, p := range []*Profile{SHAKE256, TURBOSHAKE256} {
+		for _, tag := range []string{"th__", "ctx_", "seed"} {
+			t.Run(p.Name+"/"+tag, func(t *testing.T) {
+				d := p.FromSecret([]byte("secret"))
+				d.Absorb("psk_", nil)
+				before := d.Clone()
+				deckMustPanic(t, func() { d.Absorb(tag, []byte("input")) })
+				if !bytes.Equal(d.seq, before.seq) || d.p != before.p || d.label != before.label ||
+					d.ctag != before.ctag || d.ended != before.ended {
+					t.Fatal("rejected Absorb changed the engine")
+				}
+			})
+		}
+	}
+}
+
 func TestDeriveNFramingAndSlices(t *testing.T) {
 	var input []byte
 	calls := 0
@@ -120,9 +137,11 @@ func TestEmptyContextCanonicalization(t *testing.T) {
 		if !bytes.Equal(absent, empty) {
 			t.Fatal("empty Derive context must equal omitted context")
 		}
-		d.Absorb("ctx_", []byte{})
-		if bytes.Equal(absent, d.Derive("fin", nil, SecretLen)) {
-			t.Fatal("explicitly absorbed empty field must remain distinct")
+		explicit := frame(append([]byte(nil), d.seq...), []byte("ctx_"))
+		explicit = frame(explicit, nil)
+		explicit = singleTail(explicit, "fin", SecretLen)
+		if bytes.Equal(absent, p.df(explicit, SecretLen)) {
+			t.Fatal("explicitly framed empty context must remain distinct")
 		}
 	}
 }

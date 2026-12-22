@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -81,6 +82,31 @@ func TestDuplexSeedIsInitOnly(t *testing.T) {
 	}
 }
 
+func TestDuplexAbsorbRejectsInternalTags(t *testing.T) {
+	for _, tag := range []string{"th__", "ctx_", "seed"} {
+		for _, seeded := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/seeded=%t", tag, seeded), func(t *testing.T) {
+				trace := newDuplexTrace()
+				p := newDuplexProfile(trace)
+				d := p.Init()
+				if seeded {
+					d = p.FromSecret([]byte("secret"))
+				}
+				d.Derive("rss", nil)
+				d.Absorb("psk_", nil)
+				before := *d
+				before.pending = append([]byte(nil), d.pending...)
+				profileBefore := *p
+				calls := append([]duplexCall(nil), trace.Calls...)
+				duplexMustPanic(t, func() { d.Absorb(tag, []byte("input")) })
+				if !reflect.DeepEqual(d, &before) || *p != profileBefore || !reflect.DeepEqual(trace.Calls, calls) {
+					t.Fatal("rejected Absorb changed engine or trace")
+				}
+			})
+		}
+	}
+}
+
 func TestDuplexRefusesLongInput(t *testing.T) {
 	operations := []struct {
 		name string
@@ -118,7 +144,12 @@ func TestDuplexRefusesLongInput(t *testing.T) {
 		trace := newDuplexTrace()
 		p := newDuplexProfile(trace)
 		d := p.Init()
-		d.Absorb("th__", make([]byte, 8193))
+		for len(d.pending) <= duplexMaxInput {
+			d.Absorb("psk_", nil)
+		}
+		if d.holdsSecret {
+			t.Fatal("empty PSK inputs must leave the engine unkeyed")
+		}
 		before := *d
 		pending := append([]byte(nil), d.pending...)
 		calls, engines, ratchets := len(trace.Calls), p.nextEngine, p.nextRatchet

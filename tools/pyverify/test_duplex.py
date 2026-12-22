@@ -53,6 +53,23 @@ def run_x(x, e, full_lanes=None):
 
 # ------------------------------------------------------------------ input limit
 
+@pytest.mark.parametrize("tag", [b"th__", b"ctx_", b"seed"])
+@pytest.mark.parametrize("seed", [None, b"secret"])
+def test_absorb_rejects_internal_tags(tag, seed):
+    trace = dx.Trace()
+    d = dx.init(seed, trace=trace)
+    d.derive(b"fin")
+    d.absorb(b"psk_", b"")
+    before = snapshot(d), d.schedule_label, d.number
+    calls = [dict(call) for call in trace.calls]
+    engines, ratchets = trace._engines, trace._ratchets
+    with pytest.raises(ValueError, match="invalid Absorb tag"):
+        d.absorb(tag, b"input")
+    assert (snapshot(d), d.schedule_label, d.number) == before
+    assert d.trace is trace and trace.calls == calls
+    assert (trace._engines, trace._ratchets) == (engines, ratchets)
+
+
 def test_duplex_refuses_long_input():
     for make in (
             lambda d: d.derive(b"fin"),
@@ -75,12 +92,17 @@ def test_duplex_refuses_long_input():
         d.clone()                                       # still live
     # Public (unkeyed) Ratchet also refuses pending input exceeding 8192 octets.
     trace = dx.Trace()
-    d = dx.init(trace=trace).absorb(b"th__", b"t" * 8200)
+    d = dx.init(trace=trace)
+    while len(d.pending) <= dx.MAX_INPUT:
+        d.absorb(b"psk_", b"")
+    assert not d.secret
     before = snapshot(d)
+    engines, ratchets = trace._engines, trace._ratchets
     with pytest.raises(dx.InputTooLong):
         d.ratchet()
     assert snapshot(d) == before
     assert trace.calls == []
+    assert (trace._engines, trace._ratchets) == (engines, ratchets)
     assert trace.new_ratchet() == 0
     d.clone()
 
@@ -136,11 +158,11 @@ def test_each_operation_uses_its_row4_byte_on_full_and_padded_blocks():
     d.derive_n([(b"cat", 64), (b"sat", 64), (b"exs", 64)])      # counter block
     e = d.clone()
     d.final(b"fin")
-    e.absorb(b"th__", b"t" * (128 - 8 - 15)).final(b"fin")      # 8 + 105 + 15 = 128, full
+    e.absorb(b"shs_", b"t" * (128 - 8 - 15)).final(b"fin")      # 8 + 105 + 15 = 128, full
     r = secret_engine(trace)
     r.ratchet([(b"rbk", 64), (b"ebk", 64)])             # release, absorb-only, closing
     q = secret_engine(trace)
-    q.absorb(b"th__", b"x" * (128 - 80 - 8))            # 128 pending octets: full absorb-only block
+    q.absorb(b"shs_", b"x" * (128 - 80 - 8))            # 128 pending octets: full absorb-only block
     q.ratchet()
     for c in trace.calls:
         assert c["trailer"] == OP_BYTES[c["op"]][0 if c["input_len"] == 128 else 1], c
@@ -312,7 +334,7 @@ def test_holds_a_secret():
     assert dx.init().absorb(b"psk_", b"x").secret       # nonempty psk_
     assert not dx.init().absorb(b"psk_", b"").secret    # empty psk_ is public
     assert dx.init().absorb(b"shs_", b"").secret        # any shs_
-    assert not dx.init().absorb(b"th__", b"x").absorb(b"ctx_", b"y").secret
+    assert not dx.init().absorb(b"psk_", b"").absorb(b"psk_", b"").secret
     s = dx.init().absorb(b"psk_", b"x")
     assert s.clone().secret                             # Clone continues it
     assert s.ratchet().secret                           # Ratchet continues it
@@ -325,7 +347,7 @@ def test_holds_a_secret():
 def test_clone_copies_state_pending_and_flag():
     d = secret_engine()
     d.derive_n([(b"cat", 64), (b"sat", 64), (b"exs", 64)])
-    d.absorb(b"th__", b"t")
+    d.absorb(b"shs_", b"t")
     c = d.clone()
     assert snapshot(c) == snapshot(d) and c is not d
     assert c.final(b"fin") == d.final(b"fin")
@@ -337,7 +359,7 @@ def test_ended_engines_refuse_everything():
                 lambda d: d.destroy()):
         d = secret_engine()
         d.derive(b"fin")                                # populate nonzero lanes
-        d.absorb(b"th__", b"t")                         # populate pending
+        d.absorb(b"shs_", b"t")                         # populate pending
         assert d.lanes != [0] * 25 and d.pending != b""
         end(d)
         assert d.ended and d.lanes == [0] * 25 and d.pending == b"" and not d.secret
