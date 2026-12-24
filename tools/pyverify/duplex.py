@@ -25,7 +25,7 @@ Every Keccak-p call can be recorded in a Trace in the JSON shape fixed by tools/
 import hashlib
 import itertools
 
-from verify import (REGISTERED_LABELS, SCHEDULE_LABEL, DTLS_SCHEDULE_LABEL, SECRET_LEN, FLEN,
+from verify import (PUBLIC_LABELS, SCHEDULE_LABEL, DTLS_SCHEDULE_LABEL, SECRET_LEN, FLEN,
                     emit_vector_schedule, frame, keccak_p, multi_tail, single_tail, u16)
 
 ROUNDS = 12                 # Keccak-p[1600,12]
@@ -95,7 +95,7 @@ class InputTooLong(ValueError):
 
 
 class EngineEnded(RuntimeError):
-    """The engine was ended by Final, FinalN or Ratchet."""
+    """The engine was ended by Final, FinalN, Ratchet or Destroy."""
 
 
 class Trace:
@@ -141,7 +141,7 @@ def _check_descriptors(specs, minimum):
         raise ValueError("descriptor count out of range")
     labels = [label for label, _ in specs]
     sizes = [n for _, n in specs]
-    if len(set(labels)) != len(labels) or not set(labels) <= REGISTERED_LABELS:
+    if len(set(labels)) != len(labels) or not set(labels) <= PUBLIC_LABELS:
         raise ValueError("labels must be distinct registered labels")
     if any(not 1 <= n <= 65535 for n in sizes) or sum(sizes) > 65535:
         raise ValueError("invalid individual or total output length")
@@ -228,6 +228,13 @@ class DuplexEngine:
         self._live()
         return self._copy()
 
+    def destroy(self):
+        self._live()
+        self.lanes[:] = [0] * 25                    # in place: a caller's reference to the list sees zeros too
+        self.pending = b""
+        self.secret = False
+        self.ended = True
+
     def absorb(self, tag, value):
         self._live()
         if tag not in VALID_TAGS:
@@ -239,7 +246,7 @@ class DuplexEngine:
 
     def derive(self, label, context=None, l=SECRET_LEN, _e=E_DERIVE, _op="derive"):
         self._live()
-        if label not in REGISTERED_LABELS:
+        if label not in PUBLIC_LABELS:
             raise ValueError("invalid output label")
         _check_length(l)
         x = self.pending + self._context(context) + single_tail(label, l)
@@ -254,12 +261,12 @@ class DuplexEngine:
 
     def final(self, label, context=None, l=SECRET_LEN):
         value = self.derive(label, context, l, E_FINAL, "final")
-        self.ended = True
+        self.destroy()
         return value
 
     def final_n(self, descriptors, context=None):
         values = self.derive_n(descriptors, context, E_FINAL, "final")
-        self.ended = True
+        self.destroy()
         return values
 
     def ratchet(self, descriptors=None):
@@ -267,8 +274,6 @@ class DuplexEngine:
         self._live()
         specs = None if descriptors is None else tuple(descriptors)
         sizes = None if specs is None else _check_descriptors(specs, 1)
-        if specs is not None and any(label == b"drv" for label, _ in specs):
-            raise ValueError("Ratchet output label drv is reserved")
         if not self.secret:
             if specs is not None:
                 # Rule R gives no case for outputs from an engine without a secret (the appendix: every
@@ -298,7 +303,7 @@ class DuplexEngine:
             successor = self._copy()
             successor.secret = True
         successor.ctag = b"th__"                    # Ratchet returns a live stage trunk
-        self.ended = True
+        self.destroy()
         if specs is None:
             return successor
         return (successor, *outputs)

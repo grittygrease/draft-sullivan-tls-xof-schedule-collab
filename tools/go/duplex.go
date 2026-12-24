@@ -174,6 +174,7 @@ func (d *Duplex) od(state *[25]uint64, input []byte, trailer byte, op string, re
 	for i := 0; i < duplexRate/8; i++ {
 		state[i] = binary.LittleEndian.Uint64(outer[i*8:])
 	}
+	erase(outer[:])
 	state[16] ^= uint64(encoded) | uint64(0x80)<<56
 	keccakP(state, turboRounds)
 	if d.p.trace != nil {
@@ -237,7 +238,7 @@ func duplexSingleOutput(label string, lengths []int) []Output {
 // A single descriptor uses the Derive tail, including inside Ratchet.
 func (d *Duplex) inputFor(outputs []Output, context []byte, minimum int) ([]byte, int) {
 	d.requireLive()
-	total := validateOutputs(outputs, minimum, "duplex")
+	total := validateOutputs(outputs, minimum, "duplex", false)
 	if len(context) > maxFrame {
 		panic("duplex: context exceeds frame capacity")
 	}

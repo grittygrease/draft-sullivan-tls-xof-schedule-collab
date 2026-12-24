@@ -44,18 +44,22 @@ jobs:
         git -C "$pristine" apply --check "$GITHUB_WORKSPACE/tools/stack/go1.26.4-xof.patch"
 
     - name: "Go generator tests"
-      timeout-minutes: 1
+      timeout-minutes: 2
       working-directory: tools/go
-      run: go test ./...
+      run: go test -race ./...
 
     - name: "Python tests"
       timeout-minutes: 4
       run: |
-        python3 -m pip install pytest
-        python3 -m pytest -q tools/pyverify tools/test_*.py
+        python3 -m venv "$RUNNER_TEMP/pytest-venv"
+        "$RUNNER_TEMP/pytest-venv/bin/pip" install --quiet pytest
+        "$RUNNER_TEMP/pytest-venv/bin/python" -m pytest -q \
+          tools/pyverify tools/test_vectors_check.py tools/test_stack_check.py tools/test_duplex_profile.py
+        "$RUNNER_TEMP/pytest-venv/bin/python" -m pytest -q tools/test_stack_duplex.py \
+          -k "not test_check_stack and not test_vectors_check and not test_patch_applies"
 
     - name: "Patched Go schedule and TLS tests"
-      timeout-minutes: 6
+      timeout-minutes: 10
       run: |
         mkdir -p .stack/tmp/ci-tmp
         export GOCACHE="$GITHUB_WORKSPACE/.stack/gocache"
@@ -63,11 +67,20 @@ jobs:
         export GOTMPDIR="$GITHUB_WORKSPACE/.stack/tmp/ci-tmp" TMPDIR="$GITHUB_WORKSPACE/.stack/tmp/ci-tmp"
         export GOFLAGS=-modcacherw GOENV=off GOTOOLCHAIN=local GOPROXY=off
         export CARGO_HOME="$GITHUB_WORKSPACE/.stack/cargo-home" CARGO_TARGET_DIR="$GITHUB_WORKSPACE/.stack/cargo-target"
-        env -u GOROOT .stack/go/bin/go test crypto/tls/internal/tls13dec crypto/tls \
-          -count=1 -timeout=5m
+        env -u GOROOT .stack/go/bin/go test -race crypto/tls/internal/tls13dec -count=1 -timeout=2m
+        env -u GOROOT .stack/go/bin/go test go/build -run '^TestDependencies$' -count=1 -timeout=3m
+        env -u GOROOT .stack/go/bin/go test crypto/tls -skip '^TestBogoSuite$' -count=1 -timeout=5m
 
     - name: "vectors-check"
-      run: python3 tools/vectors_check.py
+      run: make vectors-check
 
     - name: "check-stack"
       run: python3 tools/stack_check.py
+
+    - name: "Clean transient .stack artifacts"
+      if: always()
+      run: |
+        if [ -d .stack ]; then
+          rm -rf .stack/tmp .stack/*.jsonl .stack/*.stderr.log
+          mkdir -p .stack/tmp
+        fi

@@ -122,3 +122,73 @@ func TestExportedAuthenticatorUsesEncodedMessages(t *testing.T) {
 		})
 	}
 }
+
+func deckMustPanic(t *testing.T, f func()) {
+	t.Helper()
+	defer func() {
+		if recover() == nil {
+			t.Fatal("invalid operation was accepted")
+		}
+	}()
+	f()
+}
+
+func TestDeckRejectsDrvLabel(t *testing.T) {
+	ops := []struct {
+		name string
+		run  func(*Deck)
+	}{
+		{"Derive", func(d *Deck) { d.Derive("drv", nil) }},
+		{"Final", func(d *Deck) { d.Final("drv", nil) }},
+		{"DeriveN first", func(d *Deck) { d.DeriveN([]Output{{"drv", SecretLen}, {"rbk", SecretLen}}, nil) }},
+		{"DeriveN second", func(d *Deck) { d.DeriveN([]Output{{"rbk", SecretLen}, {"drv", SecretLen}}, nil) }},
+		{"FinalN first", func(d *Deck) { d.FinalN([]Output{{"drv", SecretLen}, {"rbk", SecretLen}}, nil) }},
+		{"FinalN second", func(d *Deck) { d.FinalN([]Output{{"rbk", SecretLen}, {"drv", SecretLen}}, nil) }},
+		{"RatchetN single", func(d *Deck) { d.RatchetN([]Output{{"drv", SecretLen}}) }},
+		{"RatchetN first", func(d *Deck) { d.RatchetN([]Output{{"drv", SecretLen}, {"rbk", SecretLen}}) }},
+		{"RatchetN second", func(d *Deck) { d.RatchetN([]Output{{"rbk", SecretLen}, {"drv", SecretLen}}) }},
+	}
+	for _, p := range []*Profile{SHAKE256, TURBOSHAKE256} {
+		for _, op := range ops {
+			t.Run(p.Name+"/"+op.name, func(t *testing.T) {
+				d := p.FromSecret(bytes.Repeat([]byte{0x42}, SecretLen))
+				before := d.Clone()
+				seq := append([]byte(nil), d.seq...)
+				deckMustPanic(t, func() { op.run(d) })
+				if d.ended || !bytes.Equal(d.seq, seq) {
+					t.Fatal("rejected drv operation mutated engine")
+				}
+				if !bytes.Equal(d.Final("rss", nil), before.Final("rss", nil)) {
+					t.Fatal("engine output changed after rejected drv operation")
+				}
+			})
+		}
+	}
+}
+
+func TestDeckAbsorbOversizedIsAtomic(t *testing.T) {
+	d := SHAKE256.Init()
+	d.Absorb("psk_", bytes.Repeat([]byte{0x11}, SecretLen))
+	before := d.Clone()
+	seq := append([]byte(nil), d.seq...)
+	deckMustPanic(t, func() { d.Absorb("shs_", make([]byte, maxFrame+1)) })
+	if d.ended || !bytes.Equal(d.seq, seq) {
+		t.Fatal("oversized Absorb mutated deck sequence")
+	}
+	if !bytes.Equal(d.Final("rss", nil), before.Final("rss", nil)) {
+		t.Fatal("deck unusable or changed after oversized Absorb panic")
+	}
+}
+
+func TestFrameClearsOldBackingArray(t *testing.T) {
+	old := make([]byte, 4, 4)
+	copy(old, []byte{0xde, 0xad, 0xbe, 0xef})
+	grown := frame(old, old)
+	want := []byte{0xde, 0xad, 0xbe, 0xef, 0x00, 0x04, 0xde, 0xad, 0xbe, 0xef}
+	if !bytes.Equal(grown, want) {
+		t.Fatalf("aliased frame result = %x, want %x", grown, want)
+	}
+	if !bytes.Equal(old, make([]byte, len(old))) {
+		t.Fatalf("old backing array was not cleared: %x", old)
+	}
+}

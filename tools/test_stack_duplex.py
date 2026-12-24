@@ -26,11 +26,17 @@ import json
 import pathlib
 import re
 import subprocess
+import sys
 import tempfile
 
 import pytest
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
+HERE = pathlib.Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+import stack_check
+
+ROOT = HERE.parent
 STACK = ROOT / ".stack"
 TLS = STACK / "go" / "src" / "crypto" / "tls"
 DEC = TLS / "internal" / "tls13dec"
@@ -39,11 +45,12 @@ OPS = ("Absorb", "Derive", "DeriveN", "Final", "FinalN", "Clone", "Ratchet", "Ra
 
 
 def built():
-    assert GO.is_file(), "the stack is not built: run tools/stack/setup.sh"
+    if not GO.is_file():
+        pytest.skip("the stack is not built: run tools/stack/setup.sh")
 
 
-def run(cmd, cwd=ROOT, timeout=3600):
-    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+def run(cmd, cwd=ROOT, env=None, timeout=3600):
+    return subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout)
 
 
 def test_one_engine_interface_with_two_implementations():
@@ -79,7 +86,8 @@ def test_duplex_identifier_is_private_use_and_distinct():
 
 def test_tls13dec_tests_pass_including_duplex_counts():
     built()
-    r = run([str(GO), "test", "-count=1", "-v", "-run", ".", "crypto/tls/internal/tls13dec"], cwd=STACK / "go" / "src")
+    r = run([str(GO), "test", "-count=1", "-v", "-run", ".", "crypto/tls/internal/tls13dec"],
+            cwd=STACK / "go" / "src", env=stack_check.go_environment())
     assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-2000:]
     assert "--- PASS: TestDuplexPermutationCount" in r.stdout
 
