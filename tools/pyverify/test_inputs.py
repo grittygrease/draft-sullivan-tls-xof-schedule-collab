@@ -10,7 +10,7 @@ import verify
 
 @pytest.mark.parametrize("profile", [verify.SHAKE256, verify.TURBOSHAKE256])
 @pytest.mark.parametrize("operation", [verify.derive, verify.final])
-@pytest.mark.parametrize("label", [b"", b"seed", b"FIN", b"unknown"])
+@pytest.mark.parametrize("label", [b"", b"seed", b"drv", b"FIN", b"unknown"])
 def test_xof_rejects_unregistered_single_label(profile, operation, label):
     engine = verify.init(b"secret")
     before = dict(engine)
@@ -20,7 +20,7 @@ def test_xof_rejects_unregistered_single_label(profile, operation, label):
 
 
 @pytest.mark.parametrize("operation", ["derive", "final"])
-@pytest.mark.parametrize("label", [b"", b"seed", b"FIN", b"unknown"])
+@pytest.mark.parametrize("label", [b"", b"seed", b"drv", b"FIN", b"unknown"])
 def test_duplex_rejects_unregistered_single_label(operation, label):
     engine = duplex.init(b"secret")
     before = (list(engine.lanes), engine.pending, engine.ended)
@@ -54,6 +54,52 @@ def test_duplex_seed_is_init_only():
     assert (engine.lanes, engine.pending, engine.secret) == before
     assert engine.secret
     assert len(engine.final(b"rss")) == verify.SECRET_LEN
+
+
+@pytest.mark.parametrize("profile", [verify.SHAKE256, verify.TURBOSHAKE256])
+@pytest.mark.parametrize("operation", [
+    lambda e: e.derive(b"drv"),
+    lambda e: e.final(b"drv"),
+    lambda e: e.derive_n([(b"drv", 64), (b"rbk", 64)]),
+    lambda e: e.derive_n([(b"rbk", 64), (b"drv", 64)]),
+    lambda e: e.final_n([(b"drv", 64), (b"rbk", 64)]),
+    lambda e: e.final_n([(b"rbk", 64), (b"drv", 64)]),
+    lambda e: e.ratchet([(b"drv", 64)]),
+    lambda e: e.ratchet([(b"drv", 64), (b"rbk", 64)]),
+    lambda e: e.ratchet([(b"rbk", 64), (b"drv", 64)]),
+])
+def test_xof_rejects_drv_across_public_operations(profile, operation):
+    engine = profile.from_secret(b"secret")
+    clone = engine.clone()
+    before = dict(engine.state)
+    with pytest.raises(ValueError):
+        operation(engine)
+    assert engine.state == before
+    assert engine.final(b"rss") == clone.final(b"rss")
+
+
+@pytest.mark.parametrize("operation", [
+    lambda e: e.derive(b"drv"),
+    lambda e: e.final(b"drv"),
+    lambda e: e.derive_n([(b"drv", 64), (b"rbk", 64)]),
+    lambda e: e.derive_n([(b"rbk", 64), (b"drv", 64)]),
+    lambda e: e.final_n([(b"drv", 64), (b"rbk", 64)]),
+    lambda e: e.final_n([(b"rbk", 64), (b"drv", 64)]),
+    lambda e: e.ratchet([(b"drv", 64)]),
+    lambda e: e.ratchet([(b"rbk", 64), (b"drv", 64)]),
+    lambda e: e.ratchet([(b"drv", 64), (b"rbk", 64)]),
+])
+def test_duplex_rejects_drv_across_public_operations(operation):
+    trace = duplex.Trace()
+    engine = duplex.init(b"secret", trace=trace)
+    before = (list(engine.lanes), engine.pending, engine.secret, engine.ended)
+    with pytest.raises(ValueError):
+        operation(engine)
+    assert (engine.lanes, engine.pending, engine.secret, engine.ended) == before
+    assert trace.calls == []
+    assert trace._ratchets == 0
+    successor, binder = engine.ratchet([(b"rbk", 64)])
+    assert len(binder) == len(successor.final(b"rss")) == 64
 
 
 @pytest.mark.parametrize("descriptors", [

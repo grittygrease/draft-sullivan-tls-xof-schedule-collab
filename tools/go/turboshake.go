@@ -92,6 +92,7 @@ func keccakP(a *[25]uint64, rounds int) {
 // padding is Keccak's pad10*1 with the domain byte leading.
 func keccakSponge(m []byte, domain byte, outLen, rounds int) []byte {
 	var a [25]uint64
+	defer clear(a[:])
 
 	absorb := func(block []byte) {
 		for i := 0; i < keccakRate/8; i++ {
@@ -105,15 +106,17 @@ func keccakSponge(m []byte, domain byte, outLen, rounds int) []byte {
 		m = m[keccakRate:]
 	}
 
-	last := make([]byte, keccakRate)
-	copy(last, m)
+	var last [keccakRate]byte
+	copy(last[:], m)
 	last[len(m)] = domain
 	last[keccakRate-1] |= 0x80
-	absorb(last)
+	absorb(last[:])
+	erase(last[:])
 
 	out := make([]byte, 0, outLen)
+	var block [keccakRate]byte
+	defer erase(block[:])
 	for {
-		var block [keccakRate]byte
 		for i := 0; i < keccakRate/8; i++ {
 			binary.LittleEndian.PutUint64(block[i*8:], a[i])
 		}
